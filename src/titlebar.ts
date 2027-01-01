@@ -1,8 +1,4 @@
-interface ImageMount {
-  host: HTMLElement;
-  layer: HTMLDivElement;
-  planes: [HTMLDivElement, HTMLDivElement];
-}
+import type { ImageMount } from './render/carousel.js';
 
 export interface TitlebarSource {
   mount: ImageMount;
@@ -18,21 +14,21 @@ interface CaptionImage {
 }
 
 /** Projects each sidebar's existing image scene into the native caption strip. */
-export function createTitlebarBackgrounds(document: Document, owner: string, style: HTMLStyleElement) {
+export function createTitlebarBackgrounds(document: Document, owner: string, style: HTMLStyleElement, queue: () => void) {
   const window = document.defaultView!;
   const images = new Map<ImageMount, CaptionImage>();
   const observed = new Set<Element>();
   let sources: TitlebarSource[] = [];
   let fullscreenHosts: HTMLElement[] = [];
   let disposed = false;
-  let queued = false;
+  let candidate: HTMLElement | undefined;
   let frameStyle: { frame: HTMLElement; attribute: string | null } | undefined;
   let probeStyle: { probe: HTMLElement; value: string; priority: string } | undefined;
   const pulse = document.createTextNode("");
   style.append(pulse);
   const resize = typeof window.ResizeObserver === "function" ? new window.ResizeObserver(queue) : undefined;
   const transitions = new Map<Element, Set<string>>();
-  let animation: number | undefined;
+  let lastFrame: HTMLElement | undefined;
 
   function notifyAppearance(): void {
     // Official preload observes head text, but not the probe's own attributes.
@@ -120,18 +116,17 @@ export function createTitlebarBackgrounds(document: Document, owner: string, sty
       observed.add(element);
       resize?.observe(element);
     }
-    if (transitions.size === 0 && animation !== undefined) {
-      window.cancelAnimationFrame(animation);
-      animation = undefined;
-    }
+    if (transitions.size) queue();
   }
 
   function refresh(): void {
     if (disposed) return;
     const root = document.documentElement;
-    const candidate = root.hasAttribute("data-windows-titlebar")
-      ? document.querySelector("[data-shell-overlay]")?.parentElement : undefined;
-    const frame = candidate instanceof window.HTMLElement ? candidate : undefined;
+    const frame = root.hasAttribute("data-windows-titlebar") && candidate?.isConnected ? candidate : undefined;
+    if (frame !== lastFrame) {
+      for (const mount of images.keys()) remove(mount);
+      lastFrame = frame;
+    }
     const rect = frame?.getBoundingClientRect();
     // Native fullscreen retains this padding in Harness; follow actual geometry.
     const height = frame ? Math.min(
@@ -204,19 +199,6 @@ export function createTitlebarBackgrounds(document: Document, owner: string, sty
     watch(elements);
   }
 
-  function queue(): void {
-    if (queued || disposed) return;
-    queued = true;
-    void Promise.resolve().then(() => { queued = false; refresh(); });
-  }
-
-  function animate(): void {
-    animation = undefined;
-    for (const element of transitions.keys()) if (!element.isConnected) transitions.delete(element);
-    refresh();
-    if (!disposed && transitions.size > 0) animation = window.requestAnimationFrame(animate);
-  }
-
   function transition(event: Event): void {
     const target = event.target;
     const property = (event as TransitionEvent).propertyName;
@@ -226,7 +208,7 @@ export function createTitlebarBackgrounds(document: Document, owner: string, sty
       let properties = transitions.get(target);
       if (!properties) transitions.set(target, properties = new Set());
       properties.add(property);
-      if (animation === undefined) animation = window.requestAnimationFrame(animate);
+      queue();
     } else {
       const properties = transitions.get(target);
       properties?.delete(property);
@@ -241,8 +223,11 @@ export function createTitlebarBackgrounds(document: Document, owner: string, sty
     update(nextFullscreenHosts: HTMLElement[], nextSources: TitlebarSource[]) {
       fullscreenHosts = nextFullscreenHosts;
       sources = nextSources;
+      candidate = document.querySelector('[data-shell-overlay]')?.parentElement ?? undefined;
       refresh();
     },
+    refresh,
+    tracks: (node: Element) => node === candidate || observed.has(node),
     sync,
     remove,
     lostNode(node: Node): boolean {
@@ -254,7 +239,6 @@ export function createTitlebarBackgrounds(document: Document, owner: string, sty
       observed.clear();
       window.removeEventListener("resize", queue);
       for (const name of ["transitionrun", "transitionend", "transitioncancel"]) document.removeEventListener(name, transition, true);
-      if (animation !== undefined) window.cancelAnimationFrame(animation);
       transitions.clear();
       for (const mount of images.keys()) remove(mount);
       setFrame(undefined);

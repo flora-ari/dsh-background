@@ -39,6 +39,7 @@ ${issues.join("\n")}`);
   function createDefaultConfig() {
     return {
       enabled: true,
+      showSidebarEntry: true,
       fullscreen: defaultRegion(),
       chat: defaultRegion(),
       sidebar: { ...defaultRegion(), right: defaultRightSidebarLayout() }
@@ -59,7 +60,7 @@ ${issues.join("\n")}`);
   var SIDEBAR_KEYS = /* @__PURE__ */ new Set([...REGION_KEYS, "right"]);
   var RIGHT_SIDEBAR_LAYOUT_KEYS = /* @__PURE__ */ new Set(["size", "position"]);
   var IMAGE_STYLE_KEYS = /* @__PURE__ */ new Set(["opacity", "size", "position", "blur"]);
-  var CONFIG_KEYS = /* @__PURE__ */ new Set(["enabled", ...REGION_NAMES, "sessionList"]);
+  var CONFIG_KEYS = /* @__PURE__ */ new Set(["enabled", "showSidebarEntry", ...REGION_NAMES, "sessionList"]);
   var NUMBER_WITH_UNIT = "(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:px|%|em|rem|vh|vw|vmin|vmax)";
   var NONNEGATIVE_LENGTH = new RegExp(`^(?:${NUMBER_WITH_UNIT}|0(?:\\.0+)?)$`);
   var POSITION_LENGTH = new RegExp(`^[+-]?(?:${NUMBER_WITH_UNIT}|0(?:\\.0+)?)$`);
@@ -130,13 +131,14 @@ ${issues.join("\n")}`);
       return "";
     }
     const source = value.trim();
+    if (/^idb:\/\/[A-Za-z0-9_-]{1,128}$/.test(source)) return source;
     if (/^data:image\/[a-z0-9.+-]+(?:;[^,\r\n]*)?,[\s\S]+$/i.test(source)) return source;
     try {
       const url = new URL(source);
       if (url.protocol === "http:" || url.protocol === "https:") return url.href;
     } catch {
     }
-    issues.push(`${path}: only http://, https://, and data:image URLs are supported; import local files through the settings page`);
+    issues.push(`${path}: only http://, https://, idb:// and data:image URLs are supported; import local files through the settings page`);
     return "";
   }
   function readImageStyle(value, path, issues) {
@@ -210,6 +212,7 @@ ${issues.join("\n")}`);
     checkKeys(input, CONFIG_KEYS, "", issues);
     const result = {
       enabled: readBoolean(input.enabled, true, "enabled", issues),
+      showSidebarEntry: readBoolean(input.showSidebarEntry, true, "showSidebarEntry", issues),
       fullscreen: readRegion(input.fullscreen, "fullscreen", issues),
       chat: readRegion(input.chat, "chat", issues),
       sidebar: readSidebar(input.sidebar, issues)
@@ -218,22 +221,316 @@ ${issues.join("\n")}`);
     return result;
   }
 
+  // src/media/database.ts
+  var DATABASE = "dsh-background.media";
+  var IMAGES = "images";
+  function imageKey(source, thumbnail) {
+    return thumbnail ? `${source}#thumbnail` : source;
+  }
+  function open(factory, disconnected) {
+    return new Promise((resolve, reject) => {
+      const request = factory.open(DATABASE, 1);
+      let blocked = false;
+      request.onupgradeneeded = () => request.result.createObjectStore(IMAGES);
+      request.onerror = () => reject(request.error);
+      request.onblocked = () => {
+        blocked = true;
+        reject(new Error("Media database upgrade blocked"));
+      };
+      request.onsuccess = () => {
+        const db = request.result;
+        if (blocked) return db.close();
+        db.onclose = disconnected;
+        db.onversionchange = () => {
+          db.close();
+          disconnected();
+        };
+        resolve(db);
+      };
+    });
+  }
+  function createImageDatabase(window2) {
+    let connection;
+    let closed = false;
+    function connect() {
+      if (!connection) {
+        const disconnect = () => {
+          if (connection === pending) connection = void 0;
+        };
+        const pending = open(window2.indexedDB, disconnect);
+        connection = pending;
+        pending.catch(disconnect);
+      }
+      return connection;
+    }
+    function close() {
+      closed = true;
+      connection?.then((db) => db.close(), () => {
+      });
+      connection = void 0;
+    }
+    async function run(operation, issue) {
+      if (closed && operation !== "remove") throw new Error("Media database closed");
+      const db = await connect();
+      return new Promise((resolve, reject) => {
+        const transaction = db.transaction(IMAGES, operation === "read" ? "readonly" : "readwrite");
+        transaction.onabort = () => reject(transaction.error ?? new Error("Media transaction aborted"));
+        try {
+          const request = issue(transaction.objectStore(IMAGES));
+          transaction.oncomplete = () => resolve(request.result);
+        } catch (error) {
+          transaction.abort();
+          reject(error);
+        }
+      });
+    }
+    async function remove(source) {
+      try {
+        await run("remove", (store) => {
+          store.delete(imageKey(source, true));
+          return store.delete(source);
+        });
+      } finally {
+        if (closed) close();
+      }
+    }
+    return {
+      async add(original, thumbnail) {
+        const id = window2.crypto.getRandomValues(new Uint32Array(4)).join("-");
+        const source = `idb://${id}`;
+        await run("add", (store) => {
+          if (closed) throw new Error("Media database closed");
+          if (thumbnail) store.add(thumbnail, imageKey(source, true));
+          return store.add(original, source);
+        });
+        if (closed) {
+          await remove(source);
+          throw new Error("Media database closed");
+        }
+        return source;
+      },
+      async read(source, thumbnail = false) {
+        const get = (key) => run("read", (store) => store.get(key));
+        const preview = thumbnail ? await get(imageKey(source, true)) : void 0;
+        const blob = preview ?? await get(source);
+        if (!blob) throw new Error(`Missing local image: ${source}`);
+        return blob;
+      },
+      remove,
+      close
+    };
+  }
+
+  // src/media/images.ts
+  function decodeImage(browser, source) {
+    const comma = source.indexOf(",");
+    if (comma < 0) throw new Error("Invalid data URL");
+    const header = source.slice(5, comma);
+    const body = source.slice(comma + 1);
+    if (!/;base64$/i.test(header)) {
+      const bytes2 = new TextEncoder().encode(body);
+      let size = 0;
+      for (let i = 0; i < bytes2.length; i++) {
+        if (bytes2[i] === 37 && i + 2 < bytes2.length) {
+          const hex = String.fromCharCode(bytes2[i + 1], bytes2[i + 2]);
+          if (/^[0-9a-f]{2}$/i.test(hex)) {
+            bytes2[size++] = parseInt(hex, 16);
+            i += 2;
+            continue;
+          }
+        }
+        bytes2[size++] = bytes2[i];
+      }
+      return new browser.Blob([bytes2.subarray(0, size)], { type: header });
+    }
+    const binary = browser.atob(body.includes("%") ? decodeURIComponent(body) : body);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = binary.charCodeAt(i);
+    return new browser.Blob([bytes], { type: header.slice(0, -7) });
+  }
+  function asDataUrl(browser, blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new browser.FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = reader.onabort = () => reject(reader.error ?? new Error("Image read failed"));
+      reader.readAsDataURL(blob);
+    });
+  }
+  async function decode(browser, blob) {
+    try {
+      return await browser.createImageBitmap(blob);
+    } catch {
+      const image = browser.document.createElement("img");
+      if (!image.decode) throw new Error("Image decoding unavailable");
+      image.src = await asDataUrl(browser, blob);
+      await image.decode();
+      return image;
+    }
+  }
+  async function webp(document2, bitmap, edge, quality) {
+    if (!bitmap.width || !bitmap.height) return;
+    const scale = Math.min(1, edge / Math.max(bitmap.width, bitmap.height));
+    const canvas = document2.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    try {
+      const context = canvas.getContext("2d");
+      if (!context) return;
+      context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      const result = await new Promise((resolve) => canvas.toBlob(resolve, "image/webp", quality));
+      if (result?.type === "image/webp" && result.size) return result;
+    } finally {
+      canvas.width = 0;
+    }
+  }
+  async function prepareImage(window2, blob, compress) {
+    if (!/^image\/[a-z0-9.+-]+(?:;[^,\r\n]*)?$/i.test(blob.type) || !blob.size) {
+      throw new Error("Expected a non-empty image");
+    }
+    let original = blob;
+    let thumbnail;
+    let bitmap;
+    try {
+      bitmap = await decode(window2, blob);
+      thumbnail = await webp(window2.document, bitmap, 256, 0.75);
+      if (compress && /^image\/(?:jpeg|png|bmp)$/i.test(blob.type)) {
+        const smaller = await webp(window2.document, bitmap, 3840, 0.86);
+        if (smaller && smaller.size < blob.size) original = smaller;
+      }
+    } catch {
+    } finally {
+      if (bitmap && "close" in bitmap) bitmap.close();
+    }
+    return { original, thumbnail };
+  }
+
+  // src/media-store.ts
+  var LOCAL = /^idb:\/\/[A-Za-z0-9_-]{1,128}$/;
+  var DATA = /^data:image\//i;
+  function createMediaStore(window2) {
+    const browser = window2;
+    const db = createImageDatabase(window2);
+    const cache = /* @__PURE__ */ new Map();
+    let disposed = false;
+    function checkActive() {
+      if (disposed) throw new Error("Media store disposed");
+    }
+    async function rewrite(config, match, convert) {
+      checkActive();
+      const result = structuredClone(config);
+      const replacements = /* @__PURE__ */ new Map();
+      for (const region of REGION_NAMES) {
+        const images = result[region].images;
+        for (const [index, source] of images.entries()) {
+          if (!match.test(source)) continue;
+          const next = replacements.get(source) ?? await convert(source);
+          checkActive();
+          replacements.set(source, next);
+          images[index] = next;
+        }
+      }
+      return result;
+    }
+    function revoke(entry) {
+      if (entry.url) browser.URL.revokeObjectURL(entry.url);
+      entry.url = void 0;
+    }
+    return {
+      async importImage(blob, compress = false) {
+        checkActive();
+        const { original, thumbnail } = await prepareImage(browser, blob, compress);
+        checkActive();
+        try {
+          return await db.add(original, thumbnail);
+        } catch {
+          checkActive();
+          const data = await asDataUrl(browser, original);
+          checkActive();
+          return data;
+        }
+      },
+      migrate(config, created) {
+        return rewrite(config, DATA, async (source) => {
+          if (source.includes("#")) return source;
+          let local;
+          try {
+            const { original, thumbnail } = await prepareImage(browser, decodeImage(browser, source), false);
+            local = await db.add(original, thumbnail);
+          } catch {
+            return source;
+          }
+          created?.(local);
+          return local;
+        });
+      },
+      inline(config) {
+        return rewrite(config, LOCAL, async (source) => asDataUrl(browser, await db.read(source)));
+      },
+      async acquire(source, thumbnail = false) {
+        checkActive();
+        if (!LOCAL.test(source)) return { url: source, release() {
+        } };
+        const key = imageKey(source, thumbnail);
+        const entry = cache.get(key) ?? { refs: 0 };
+        if (entry.removed) throw new Error(`Missing local image: ${source}`);
+        cache.set(key, entry);
+        entry.refs++;
+        let released = false;
+        function release() {
+          if (released) return;
+          released = true;
+          if (--entry.refs === 0) {
+            cache.delete(key);
+            revoke(entry);
+          }
+        }
+        try {
+          if (!entry.url) {
+            entry.blob ??= db.read(source, thumbnail);
+            const blob = await entry.blob;
+            checkActive();
+            entry.url ??= browser.URL.createObjectURL(blob);
+            entry.blob = void 0;
+          }
+          return { url: entry.url, release };
+        } catch (error) {
+          release();
+          throw error;
+        }
+      },
+      async remove(source) {
+        if (!LOCAL.test(source)) return;
+        await db.remove(source);
+        for (const thumbnail of [false, true]) {
+          const entry = cache.get(imageKey(source, thumbnail));
+          if (entry) entry.removed = true;
+        }
+      },
+      dispose() {
+        disposed = true;
+        for (const entry of cache.values()) revoke(entry);
+        cache.clear();
+        db.close();
+      }
+    };
+  }
+
   // src/titlebar.ts
-  function createTitlebarBackgrounds(document2, owner, style) {
+  function createTitlebarBackgrounds(document2, owner, style, queue) {
     const window2 = document2.defaultView;
     const images = /* @__PURE__ */ new Map();
     const observed = /* @__PURE__ */ new Set();
-    let sources = [];
+    let sources2 = [];
     let fullscreenHosts = [];
     let disposed = false;
-    let queued = false;
+    let candidate;
     let frameStyle;
     let probeStyle;
     const pulse = document2.createTextNode("");
     style.append(pulse);
     const resize = typeof window2.ResizeObserver === "function" ? new window2.ResizeObserver(queue) : void 0;
     const transitions = /* @__PURE__ */ new Map();
-    let animation;
+    let lastFrame;
     function notifyAppearance() {
       pulse.data = pulse.data === "" ? "\n" : "";
     }
@@ -248,8 +545,8 @@ ${issues.join("\n")}`);
       if (!active || probeStyle) return;
       const candidates = [...document2.body.children].filter((element) => {
         if (!(element instanceof window2.HTMLElement) || element.tagName !== "SPAN") return false;
-        const css = element.style;
-        return css.getPropertyValue("position") === "fixed" && css.getPropertyValue("visibility") === "hidden" && css.getPropertyValue("pointer-events") === "none" && css.getPropertyValue("background-color") === "var(--dsw-specific-sidebar-fill)" && css.getPropertyValue("color") === "var(--dsw-alias-label-primary)";
+        const css2 = element.style;
+        return css2.getPropertyValue("position") === "fixed" && css2.getPropertyValue("visibility") === "hidden" && css2.getPropertyValue("pointer-events") === "none" && css2.getPropertyValue("background-color") === "var(--dsw-specific-sidebar-fill)" && css2.getPropertyValue("color") === "var(--dsw-alias-label-primary)";
       });
       if (candidates.length !== 1) return;
       const probe = candidates[0];
@@ -278,11 +575,11 @@ ${issues.join("\n")}`);
       const image = images.get(mount);
       if (!image) return;
       mount.planes.forEach((plane, index) => {
-        const css = plane.style.cssText;
-        if (image.paint[index] === css) return;
-        image.paint[index] = css;
+        const css2 = plane.style.cssText;
+        if (image.paint[index] === css2) return;
+        image.paint[index] = css2;
         const copy = image.planes[index];
-        copy.style.cssText = css;
+        copy.style.cssText = css2;
         copy.style.position = "absolute";
         copy.style.inset = plane.style.inset || "0px";
         copy.style.backgroundRepeat = "no-repeat";
@@ -308,16 +605,16 @@ ${issues.join("\n")}`);
         observed.add(element);
         resize?.observe(element);
       }
-      if (transitions.size === 0 && animation !== void 0) {
-        window2.cancelAnimationFrame(animation);
-        animation = void 0;
-      }
+      if (transitions.size) queue();
     }
     function refresh() {
       if (disposed) return;
       const root = document2.documentElement;
-      const candidate = root.hasAttribute("data-windows-titlebar") ? document2.querySelector("[data-shell-overlay]")?.parentElement : void 0;
-      const frame = candidate instanceof window2.HTMLElement ? candidate : void 0;
+      const frame = root.hasAttribute("data-windows-titlebar") && candidate?.isConnected ? candidate : void 0;
+      if (frame !== lastFrame) {
+        for (const mount of images.keys()) remove(mount);
+        lastFrame = frame;
+      }
       const rect = frame?.getBoundingClientRect();
       const height = frame ? Math.min(
         Number.parseFloat(window2.getComputedStyle(root).getPropertyValue("--dsh-windows-titlebar-height")) || 0,
@@ -327,9 +624,9 @@ ${issues.join("\n")}`);
       const global = !!active && fullscreenHosts.some((host) => host === frame || host.contains(frame));
       const desired = /* @__PURE__ */ new Set();
       const elements = /* @__PURE__ */ new Set();
-      if (active && (global || sources.length > 0)) {
+      if (active && (global || sources2.length > 0)) {
         elements.add(frame);
-        for (const source of sources) {
+        for (const source of sources2) {
           const { mount, side, panel } = source;
           if (!mount.host.isConnected || !frame.contains(mount.host) || mount.host.closest('[hidden], [aria-hidden="true"]')) continue;
           const body = mount.host.getBoundingClientRect();
@@ -392,20 +689,6 @@ ${issues.join("\n")}`);
       setProbe(global || images.size > 0);
       watch(elements);
     }
-    function queue() {
-      if (queued || disposed) return;
-      queued = true;
-      void Promise.resolve().then(() => {
-        queued = false;
-        refresh();
-      });
-    }
-    function animate() {
-      animation = void 0;
-      for (const element of transitions.keys()) if (!element.isConnected) transitions.delete(element);
-      refresh();
-      if (!disposed && transitions.size > 0) animation = window2.requestAnimationFrame(animate);
-    }
     function transition(event) {
       const target = event.target;
       const property = event.propertyName;
@@ -414,7 +697,7 @@ ${issues.join("\n")}`);
         let properties = transitions.get(target);
         if (!properties) transitions.set(target, properties = /* @__PURE__ */ new Set());
         properties.add(property);
-        if (animation === void 0) animation = window2.requestAnimationFrame(animate);
+        queue();
       } else {
         const properties = transitions.get(target);
         properties?.delete(property);
@@ -427,9 +710,12 @@ ${issues.join("\n")}`);
     return {
       update(nextFullscreenHosts, nextSources) {
         fullscreenHosts = nextFullscreenHosts;
-        sources = nextSources;
+        sources2 = nextSources;
+        candidate = document2.querySelector("[data-shell-overlay]")?.parentElement ?? void 0;
         refresh();
       },
+      refresh,
+      tracks: (node) => node === candidate || observed.has(node),
       sync,
       remove,
       lostNode(node) {
@@ -441,7 +727,6 @@ ${issues.join("\n")}`);
         observed.clear();
         window2.removeEventListener("resize", queue);
         for (const name of ["transitionrun", "transitionend", "transitioncancel"]) document2.removeEventListener(name, transition, true);
-        if (animation !== void 0) window2.cancelAnimationFrame(animation);
         transitions.clear();
         for (const mount of images.keys()) remove(mount);
         setFrame(void 0);
@@ -451,27 +736,36 @@ ${issues.join("\n")}`);
   }
 
   // src/composer-background.ts
-  function createComposerBackgrounds(document2, owner) {
+  var CARD = '[data-composer-seat][data-conversation-region="composer"] [data-composer-card]';
+  var MENU = "[data-trigger-menu][data-menu-material]";
+  var PANEL = '[data-shortcut-modal="settings"]';
+  var FLOATING_SURFACES = `[data-composer-card], ${MENU}, ${PANEL}`;
+  function createComposerBackgrounds(document2, owner, queue) {
     const window2 = document2.defaultView;
     const images = /* @__PURE__ */ new Map();
     const observed = /* @__PURE__ */ new Set();
     const resize = typeof window2.ResizeObserver === "function" ? new window2.ResizeObserver(queue) : void 0;
-    let mounts = [];
-    let disposed = false;
-    let queued = false;
+    const settingsMarker = "data-dsh-settings-open";
+    const previous = document2.documentElement.getAttribute(settingsMarker);
     function ownedDiv(marker) {
       const node = document2.createElement("div");
       node.setAttribute(marker, "");
       node.setAttribute("data-dsh-background-owner", owner);
       return node;
     }
+    function settingsOpen(open2) {
+      if (open2) document2.documentElement.setAttribute(settingsMarker, owner);
+      else if (document2.documentElement.getAttribute(settingsMarker) === owner) {
+        if (previous === null) document2.documentElement.removeAttribute(settingsMarker);
+        else document2.documentElement.setAttribute(settingsMarker, previous);
+      }
+    }
     function remove(surface) {
       const image = images.get(surface);
       if (!image) return;
       image.clip.remove();
-      for (const { property, value, priority } of image.saved) {
-        if (value === "") surface.style.removeProperty(property);
-        else surface.style.setProperty(property, value, priority);
+      if (image.position && surface.style.position === "relative") {
+        surface.style.setProperty("position", image.position.value, image.position.priority);
       }
       const marker = `data-dsh-${image.kind}-surface`;
       if (image.attribute === null) surface.removeAttribute(marker);
@@ -479,23 +773,11 @@ ${issues.join("\n")}`);
       images.delete(surface);
     }
     function add(surface, kind) {
-      const styles = { "backdrop-filter": "none", isolation: "isolate" };
-      if (kind === "composer") {
-        styles["background-color"] = "transparent";
-        styles["background-image"] = "none";
+      let position;
+      if (["static", ""].includes(window2.getComputedStyle(surface).position)) {
+        position = { value: surface.style.position, priority: surface.style.getPropertyPriority("position") };
+        surface.style.setProperty("position", "relative", "important");
       }
-      if (surface.hasAttribute("data-trigger-menu")) {
-        styles["--dsw-menu-surface-fill"] = "transparent";
-        styles["--dsw-menu-backdrop-filter"] = "none";
-        styles["--dsw-specific-menu"] = "transparent";
-      }
-      if (["static", ""].includes(window2.getComputedStyle(surface).position)) styles.position = "relative";
-      const saved = Object.keys(styles).map((property) => ({
-        property,
-        value: surface.style.getPropertyValue(property),
-        priority: surface.style.getPropertyPriority(property)
-      }));
-      for (const [property, value] of Object.entries(styles)) surface.style.setProperty(property, value, "important");
       const clip = ownedDiv(`data-dsh-${kind}-background`);
       clip.setAttribute("aria-hidden", "true");
       Object.assign(clip.style, {
@@ -506,62 +788,80 @@ ${issues.join("\n")}`);
         zIndex: "-1",
         pointerEvents: "none",
         userSelect: "none",
-        // Opacity and transparent PNGs must composite over the theme, not chat text.
+        // Transparent images must composite over the theme rather than chat or sidebar text.
         backgroundColor: "var(--dsw-alias-bg-base, Canvas)"
       });
       surface.prepend(clip);
       const marker = `data-dsh-${kind}-surface`;
       const attribute = surface.getAttribute(marker);
       surface.setAttribute(marker, owner);
-      const image = { kind, clip, scenes: /* @__PURE__ */ new Map(), saved, attribute };
+      const image = { kind, clip, scenes: /* @__PURE__ */ new Map(), position, attribute };
       images.set(surface, image);
       return image;
     }
     function syncScene(source, image) {
       image.scene.style.backgroundColor = source.layer.style.backgroundColor;
       source.planes.forEach((plane, index) => {
-        const css = plane.style.cssText;
-        if (image.paint[index] === css) return;
-        image.paint[index] = css;
+        const css2 = plane.style.cssText;
+        if (image.paint[index] === css2) return;
+        image.paint[index] = css2;
         const copy = image.planes[index];
-        copy.style.cssText = css;
+        copy.style.cssText = css2;
         copy.style.position = "absolute";
         copy.style.backgroundRepeat = "no-repeat";
         copy.style.pointerEvents = "none";
       });
     }
     function refresh() {
-      if (disposed) return;
+      const layers = /* @__PURE__ */ new Map();
+      const clips = /* @__PURE__ */ new Map();
+      for (const image of images.values()) {
+        clips.set(image, image.clip.getBoundingClientRect());
+        for (const mount of image.scenes.keys()) {
+          if (!layers.has(mount)) layers.set(mount, mount.layer.getBoundingClientRect());
+        }
+      }
+      for (const [image, bounds] of clips) {
+        for (const [mount, scene] of image.scenes) {
+          const rect = layers.get(mount);
+          Object.assign(scene.scene.style, {
+            left: `${rect.left - bounds.left}px`,
+            top: `${rect.top - bounds.top}px`,
+            width: `${rect.width}px`,
+            height: `${rect.height}px`
+          });
+        }
+      }
+    }
+    function update(mounts) {
       const desired = /* @__PURE__ */ new Map();
-      for (const card of document2.querySelectorAll('[data-composer-seat][data-conversation-region="composer"] [data-composer-card]')) {
-        if (!(card instanceof window2.HTMLElement)) continue;
-        const sources = mounts.filter((mount) => mount.host.contains(card));
-        if (sources.length === 0) continue;
-        desired.set(card, { sources, kind: "composer" });
-        for (const menu of card.querySelectorAll("[data-trigger-menu][data-menu-material]")) {
-          if (menu instanceof window2.HTMLElement) desired.set(menu, { sources, kind: "composer" });
+      let settings = false;
+      if (mounts.length) {
+        for (const card of document2.querySelectorAll(CARD)) {
+          const sources2 = mounts.filter((mount) => mount.host.contains(card));
+          if (!sources2.length) continue;
+          desired.set(card, { sources: sources2, kind: "composer" });
+          for (const menu of card.querySelectorAll(MENU)) desired.set(menu, { sources: sources2, kind: "composer" });
+        }
+        for (const panel of document2.querySelectorAll(PANEL)) {
+          settings = true;
+          desired.set(panel, { sources: mounts, kind: "settings" });
         }
       }
-      if (mounts.length > 0) {
-        for (const panel of document2.querySelectorAll('[data-shortcut-modal="settings"]')) {
-          if (panel instanceof window2.HTMLElement) {
-            desired.set(panel, { sources: mounts, kind: "settings" });
-          }
-        }
+      settingsOpen(settings);
+      for (const [surface, image] of images) {
+        if (desired.get(surface)?.kind !== image.kind || image.clip.parentElement !== surface) remove(surface);
       }
-      for (const surface of images.keys()) if (!desired.has(surface)) remove(surface);
       const elements = /* @__PURE__ */ new Set();
-      for (const [surface, { sources, kind }] of desired) {
-        if (images.has(surface) && !images.get(surface).clip.isConnected) remove(surface);
+      for (const [surface, { sources: sources2, kind }] of desired) {
         const image = images.get(surface) ?? add(surface, kind);
-        const bounds = image.clip.getBoundingClientRect();
         elements.add(surface);
         for (const [mount, scene] of image.scenes) {
-          if (sources.includes(mount)) continue;
+          if (sources2.includes(mount)) continue;
           scene.scene.remove();
           image.scenes.delete(mount);
         }
-        for (const [order, mount] of sources.entries()) {
+        for (const [order, mount] of sources2.entries()) {
           let scene = image.scenes.get(mount);
           if (!scene) {
             const layer = ownedDiv(`data-dsh-${kind}-scene`);
@@ -571,16 +871,9 @@ ${issues.join("\n")}`);
             image.clip.append(layer);
             scene = { scene: layer, planes, paint: ["unset", "unset"] };
             image.scenes.set(mount, scene);
+            syncScene(mount, scene);
           }
-          const rect = mount.layer.getBoundingClientRect();
-          Object.assign(scene.scene.style, {
-            left: `${rect.left - bounds.left}px`,
-            top: `${rect.top - bounds.top}px`,
-            width: `${rect.width}px`,
-            height: `${rect.height}px`,
-            zIndex: String(order)
-          });
-          syncScene(mount, scene);
+          scene.scene.style.zIndex = String(order);
           elements.add(mount.layer);
         }
       }
@@ -594,21 +887,24 @@ ${issues.join("\n")}`);
         resize?.observe(element);
         observed.add(element);
       }
+      refresh();
     }
-    function queue() {
-      if (queued || disposed) return;
-      queued = true;
-      void Promise.resolve().then(() => {
-        queued = false;
-        refresh();
-      });
+    function scroll() {
+      if (images.size) queue();
     }
-    window2.addEventListener("resize", queue);
-    document2.addEventListener("scroll", queue, true);
+    document2.addEventListener("scroll", scroll, true);
     return {
-      update(nextMounts) {
-        mounts = nextMounts;
-        refresh();
+      update,
+      refresh,
+      tracks(node) {
+        for (const [surface, image] of images) {
+          if (node.contains(surface)) return true;
+          if (image.kind === "composer") {
+            const nearest = surface.closest("[data-dsh-background-chat], [data-dsh-background-right], [data-dsh-background-fullscreen]");
+            if (nearest?.contains(node)) return true;
+          }
+        }
+        return false;
       },
       sync(mount) {
         for (const image of images.values()) {
@@ -620,17 +916,18 @@ ${issues.join("\n")}`);
         return [...images.values()].some((image) => image.clip === node && !image.clip.isConnected);
       },
       dispose() {
-        disposed = true;
         resize?.disconnect();
         observed.clear();
-        window2.removeEventListener("resize", queue);
-        document2.removeEventListener("scroll", queue, true);
+        document2.removeEventListener("scroll", scroll, true);
         for (const surface of images.keys()) remove(surface);
+        settingsOpen(false);
       }
     };
   }
 
   // src/plugin-surfaces.ts
+  var PLUGIN_SEAT = '[data-slot="main"] > *, [data-slot="sidebar.right.pane.tab"] > *, [data-dsh-plugin]';
+  var MARKER = "data-dsh-plugin-surface";
   var LAYOUT_ELEMENTS = "div, main, section, aside, article, header, footer, nav, form, ul, ol, li";
   var NATIVE_CONTENT = '[data-slot="main.conversation"], [data-testid="task-manager-page"], [data-slot="conversation.chat.flow"], [data-chat-node-key]';
   var FOREGROUND = [
@@ -660,63 +957,458 @@ ${issues.join("\n")}`);
     '[aria-selected="true"]',
     '[aria-pressed="true"]'
   ].join(", ");
-  function pluginSurfaceStyles(document2, hosts, owned) {
+  function neutral(style) {
+    if (style.backgroundImage.includes("url(")) return false;
+    const color = style.backgroundColor;
+    const rgb = color.match(/^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/);
+    if (!rgb) return !color || color === "transparent";
+    const channels = rgb.slice(1, 4).map(Number);
+    return Math.max(...channels) - Math.min(...channels) <= 24;
+  }
+  function isPanel(style) {
+    return [
+      style.borderRadius,
+      style.borderTopLeftRadius,
+      style.borderTopRightRadius,
+      style.borderBottomLeftRadius,
+      style.borderBottomRightRadius,
+      style.borderTopWidth,
+      style.borderRightWidth,
+      style.borderBottomWidth,
+      style.borderLeftWidth
+    ].some((value) => parseFloat(value) > 0);
+  }
+  function createPluginSurfaces(document2, owner, restore) {
     const window2 = document2.defaultView;
+    const marked = /* @__PURE__ */ new Map();
     const roots = /* @__PURE__ */ new Set();
-    const desired = /* @__PURE__ */ new Map();
-    const panels = /* @__PURE__ */ new Set();
-    const clear = { "background-color": "transparent", "background-image": "none" };
-    for (const host of hosts) {
-      const candidates = host.querySelectorAll([
-        '[data-slot="main"] > *',
-        '[data-slot="sidebar.right.pane.tab"] > *',
-        "[data-dsh-plugin]"
-      ].join(", "));
-      for (const root of candidates) {
-        if (!(root instanceof window2.HTMLElement) || owned(root) || root.closest(FOREGROUND) || root.matches(NATIVE_CONTENT) || root.closest(NATIVE_CONTENT) || root.querySelector(NATIVE_CONTENT)) continue;
-        roots.add(root);
+    function clear() {
+      for (const [node, value] of marked) {
+        restore(node);
+        if (value === null) node.removeAttribute(MARKER);
+        else node.setAttribute(MARKER, value);
       }
+      marked.clear();
+      roots.clear();
     }
-    for (const root of roots) {
-      if ([...roots].some((other) => other !== root && other.contains(root))) continue;
-      const parent = root.parentElement;
-      if (parent?.matches('[data-slot="main"], [data-slot="sidebar.right.pane.tab"]')) {
-        desired.set(parent, clear);
-      }
-      for (const surface of [root, ...root.querySelectorAll(LAYOUT_ELEMENTS)]) {
-        if (!(surface instanceof window2.HTMLElement) || owned(surface) || surface.closest(FOREGROUND) || surface.closest(NATIVE_CONTENT)) continue;
-        const computed = window2.getComputedStyle(surface);
-        if (surface !== root) {
-          if (computed.backgroundImage.includes("url(")) continue;
-          const color = computed.backgroundColor;
-          const rgb = color.match(/^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/);
-          if (rgb) {
-            const channels = rgb.slice(1, 4).map(Number);
-            if (Math.max(...channels) - Math.min(...channels) > 24) continue;
-          } else if (color && color !== "transparent") continue;
+    function update(hosts) {
+      clear();
+      const desired = /* @__PURE__ */ new Map();
+      const panels = /* @__PURE__ */ new Set();
+      for (const host of hosts) {
+        for (const root of host.querySelectorAll(PLUGIN_SEAT)) {
+          if (!(root instanceof window2.HTMLElement) || root.hasAttribute("data-dsh-background-owner") || root.closest(FOREGROUND) || root.closest(NATIVE_CONTENT) || root.querySelector(NATIVE_CONTENT)) continue;
+          roots.add(root);
         }
-        desired.set(surface, clear);
-        const rounded = [
-          computed.borderTopLeftRadius,
-          computed.borderTopRightRadius,
-          computed.borderBottomLeftRadius,
-          computed.borderBottomRightRadius
-        ].some((value) => parseFloat(value) > 0);
-        const bordered = [
-          computed.borderTopWidth,
-          computed.borderRightWidth,
-          computed.borderBottomWidth,
-          computed.borderLeftWidth
-        ].some((value) => parseFloat(value) > 0);
-        if (surface !== root && surface.children.length > 0 && (rounded || bordered)) panels.add(surface);
+      }
+      for (const root of roots) {
+        if ([...roots].some((other) => other !== root && other.contains(root))) continue;
+        const parent = root.parentElement;
+        if (parent?.matches('[data-slot="main"], [data-slot="sidebar.right.pane.tab"]')) desired.set(parent, "clear");
+        desired.set(root, "clear");
+        for (const surface of root.querySelectorAll(LAYOUT_ELEMENTS)) {
+          if (!(surface instanceof window2.HTMLElement) || surface.hasAttribute("data-dsh-background-owner") || surface.closest(FOREGROUND) || surface.closest(NATIVE_CONTENT)) continue;
+          const style = window2.getComputedStyle(surface);
+          if (!neutral(style)) continue;
+          if (!surface.children.length || !isPanel(style)) {
+            desired.set(surface, "clear");
+            continue;
+          }
+          panels.add(surface);
+          let ancestor = surface.parentElement;
+          while (ancestor && !panels.has(ancestor)) ancestor = ancestor.parentElement;
+          desired.set(surface, ancestor ? "nested" : "glass");
+        }
+      }
+      for (const [node, kind] of desired) {
+        marked.set(node, node.getAttribute(MARKER));
+        node.setAttribute(MARKER, `${owner}-${kind}`);
       }
     }
-    for (const panel of panels) {
-      let parent = panel.parentElement;
-      while (parent && !panels.has(parent)) parent = parent.parentElement;
-      desired.set(panel, { ...clear, "backdrop-filter": parent ? "none" : "blur(6px)" });
+    return {
+      update,
+      clear,
+      contains(node) {
+        for (const root of roots) if (root.contains(node)) return true;
+        return false;
+      }
+    };
+  }
+
+  // src/render/carousel.ts
+  function imageCssUrl(source) {
+    return `url("${source.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/[\r\n\f]/g, "")}")`;
+  }
+  function decode2(image, url) {
+    if (typeof image.decode === "function") {
+      image.src = url;
+      return image.decode();
     }
-    return desired;
+    return new Promise((resolve, reject) => {
+      image.onload = () => resolve();
+      image.onerror = reject;
+      image.src = url;
+    });
+  }
+  function createCarousel(window2, initial, right, sync, options) {
+    const mounts = /* @__PURE__ */ new Map();
+    let config = initial;
+    let index = startIndex();
+    let current;
+    let outgoing;
+    let pending;
+    let timer;
+    let deadline = 0;
+    let remaining;
+    let fadeTimer;
+    let paused = false;
+    function startIndex() {
+      const count = config.images.length;
+      return (right || config.random) && count > 1 ? Math.floor(Math.random() * count) : 0;
+    }
+    function stopClock() {
+      if (timer !== void 0) window2.clearTimeout(timer);
+      timer = void 0;
+      remaining = void 0;
+    }
+    function schedule() {
+      if (paused || pending || timer !== void 0 || !current || config.interval === 0 || config.images.length < 2) return;
+      const delay = remaining ?? config.interval * 1e3;
+      remaining = void 0;
+      deadline = window2.performance.now() + delay;
+      timer = window2.setTimeout(() => {
+        timer = void 0;
+        next(true);
+      }, delay);
+    }
+    function cancel() {
+      stopClock();
+      const request = pending;
+      pending = void 0;
+      if (request?.timeout !== void 0) window2.clearTimeout(request.timeout);
+      request?.image?.removeAttribute("src");
+      request?.lease?.release();
+    }
+    function clear(slide) {
+      for (const mount of mounts.values()) {
+        const plane = mount.planes[slide.plane];
+        plane.style.backgroundImage = "";
+        plane.style.opacity = "0";
+        sync(mount);
+      }
+      slide.lease.release();
+    }
+    function finishFade() {
+      if (fadeTimer !== void 0) window2.clearTimeout(fadeTimer);
+      fadeTimer = void 0;
+      if (outgoing) clear(outgoing);
+      outgoing = void 0;
+    }
+    function stop() {
+      cancel();
+      finishFade();
+      if (current) clear(current);
+      current = void 0;
+    }
+    function paint(mount, slide, animate) {
+      const plane = mount.planes[slide.plane];
+      const other = mount.planes[1 - slide.plane];
+      const override = config.styles[slide.index];
+      const blur = override?.blur ?? config.blur;
+      const transition = animate ? `opacity ${config.transition}s ease` : "none";
+      if (plane.style.backgroundImage === "") plane.style.backgroundImage = imageCssUrl(slide.lease.url);
+      plane.style.backgroundSize = right?.size ?? override?.size ?? config.size;
+      plane.style.backgroundPosition = right?.position ?? override?.position ?? config.position;
+      plane.style.filter = blur === 0 ? "none" : `blur(${blur}px)`;
+      plane.style.inset = blur === 0 ? "0px" : `${-Math.ceil(blur * 2)}px`;
+      plane.style.transition = transition;
+      plane.style.opacity = String(override?.opacity ?? config.opacity);
+      other.style.transition = transition;
+      other.style.opacity = "0";
+      sync(mount);
+    }
+    function display(slide) {
+      finishFade();
+      if (current && current !== slide) {
+        if (config.transition > 0) {
+          outgoing = current;
+          fadeTimer = window2.setTimeout(finishFade, Math.min(config.transition * 1e3, 2147483647));
+        } else clear(current);
+      }
+      current = slide;
+      pending = void 0;
+      for (const mount of mounts.values()) paint(mount, slide, !!outgoing);
+      schedule();
+    }
+    async function load(request) {
+      const attempted = /* @__PURE__ */ new Set();
+      const count = config.images.length;
+      for (let attempt = 0; attempt < count && pending === request; attempt++) {
+        const source = config.images[index];
+        if (current?.source === source) {
+          if (attempt === 0) {
+            current.index = index;
+            display(current);
+            return;
+          }
+        } else if (!attempted.has(source)) {
+          attempted.add(source);
+          let lease;
+          try {
+            if (source.startsWith("idb:")) {
+              if (!options.media) throw new Error("Missing image store");
+              lease = await options.media.acquire(source);
+              if (pending !== request) return lease.release();
+            } else lease = { url: source, release() {
+            } };
+            request.lease = lease;
+            request.image = new window2.Image();
+            const decoded = decode2(request.image, lease.url);
+            if (/^https?:/i.test(lease.url)) {
+              const timeout = new Promise((_, reject) => {
+                request.timeout = window2.setTimeout(() => reject(new Error("Image timed out")), 15e3);
+              });
+              try {
+                await Promise.race([decoded, timeout]);
+              } finally {
+                window2.clearTimeout(request.timeout);
+                request.timeout = void 0;
+              }
+            } else await decoded;
+          } catch {
+            if (pending !== request) return;
+            request.image?.removeAttribute("src");
+            request.lease?.release();
+            request.lease = void 0;
+            options.onFailure?.(source, true);
+            if (pending !== request) return;
+            index = (index + 1) % count;
+            continue;
+          }
+          if (pending !== request) return;
+          display({ source, lease, index, plane: current?.plane === 0 ? 1 : 0 });
+          options.onFailure?.(source, false);
+          return;
+        }
+        index = (index + 1) % count;
+      }
+      if (pending !== request) return;
+      pending = void 0;
+      if (current) index = current.index;
+      schedule();
+    }
+    function select(target, automatic = false) {
+      if (!Number.isInteger(target) || target < 0 || target >= config.images.length) return;
+      if (pending && target === index && automatic === pending.automatic) return;
+      cancel();
+      index = target;
+      if (mounts.size) void load(pending = { automatic });
+    }
+    function next(automatic = false) {
+      const count = config.images.length;
+      if (count < 2 || !mounts.size) return;
+      const offset = config.random ? 1 + Math.floor(Math.random() * (count - 1)) : 1;
+      select((index + offset) % count, automatic);
+    }
+    return {
+      mounts,
+      next,
+      select,
+      get rotatable() {
+        return config.images.length > 1 && [...mounts.values()].some((mount) => mount.layer.isConnected);
+      },
+      attach(mount) {
+        mounts.set(mount.host, mount);
+        if (current) paint(mount, current, false);
+        else if (mounts.size === 1) select(index);
+      },
+      detach(mount) {
+        mounts.delete(mount.host);
+        if (!mounts.size) stop();
+      },
+      setPaused(value) {
+        if (paused === value) return;
+        paused = value;
+        if (!paused) return schedule();
+        if (timer !== void 0) {
+          remaining = Math.max(0, deadline - window2.performance.now());
+          window2.clearTimeout(timer);
+          timer = void 0;
+        }
+        if (pending?.automatic) {
+          cancel();
+          index = current?.index ?? index;
+          remaining = 0;
+        }
+      },
+      update(next2, layout) {
+        const previous = config;
+        config = next2;
+        right = layout;
+        const changed = previous.images.length !== next2.images.length || previous.images.some((source, i) => source !== next2.images[i]);
+        if (changed) {
+          cancel();
+          finishFade();
+          const retained = current ? next2.images.indexOf(current.source) : -1;
+          if (current && retained < 0) stop();
+          index = retained >= 0 ? retained : startIndex();
+          if (current) current.index = index;
+          else if (mounts.size && next2.enabled && next2.images.length) select(index);
+        }
+        if (previous.interval !== next2.interval) {
+          stopClock();
+          if (!next2.interval && pending?.automatic) {
+            cancel();
+            index = current?.index ?? index;
+          }
+        }
+        if (current) {
+          for (const mount of mounts.values()) paint(mount, current, !!outgoing);
+        }
+        schedule();
+      }
+    };
+  }
+
+  // src/render/surfaces.ts
+  var GLASS = `:is(
+  [class*="_userStack"] > [class*="_bubble"], [data-context-injection-body], [data-system-prompt-body],
+  [data-variant="others"] pre[class*="_body"], [data-message-attachments] > [class*="_fileCard"],
+  [class*="_markdown"] :not(pre) > code, [class*="_markdown"] pre, [class*="_markdown"] blockquote,
+  [class*="_markdown"] [class*="_tableScroll"], [data-presented-file], .md-code-block,
+  [data-read], [data-diff], [data-terminal], [data-search], [data-web]
+)`;
+  var CHROME = `:is(
+  .md-code-block > :has(> [data-code-block-banner]), .md-code-block [data-code-block-banner],
+  .md-code-block [data-code-block-content], .md-code-block pre, .md-code-block pre > code,
+  [data-read] > [data-code-block-banner], [data-diff] > [data-code-block-banner],
+  [data-terminal] button[class*="_copyButton"], [data-search] > [class*="_header"],
+  [class*="_markdown"] [class*="_tableScroll"] :is(table, thead, tbody, tr, th, td)
+)`;
+  var CONTENT = ':is([data-slot="conversation.chat.flow"], [data-chat-node-key], [data-slot="conversation.chat.node"])';
+  var TRANSPARENT = { "background-color": "transparent" };
+  var CLEAR = { ...TRANSPARENT, "background-image": "none" };
+  var GLASS_FILL = { ...CLEAR, "backdrop-filter": "blur(6px)" };
+  var NESTED = { ...CLEAR, "backdrop-filter": "none" };
+  function rulesFor(owner) {
+    const full = `[data-dsh-background-fullscreen="${owner}"]`;
+    const chat = `[data-dsh-background-chat="${owner}"]`;
+    const left = `[data-dsh-background-sidebar="${owner}"]`;
+    const right = `[data-dsh-background-right="${owner}"]`;
+    const layout = `:is(${full}, ${chat}, ${right})`;
+    const messages2 = `:is(${layout} ${CONTENT}, ${layout}${CONTENT})`;
+    const sidebar = `:is(${left}, ${full} [data-slot="sidebar"] > *)`;
+    const trace = `:is(${full}, ${chat}) [data-slot="conversation.view"] > [data-conversation-composer-overlay]:has([data-trajectory-scroll])`;
+    const task = `${full} [data-slot="main"] > [data-testid="task-manager-page"]`;
+    const composer = `[data-dsh-composer-surface="${owner}"]`;
+    const settings = `[data-dsh-settings-surface="${owner}"]`;
+    return [
+      [`${full}, ${full} [data-slot="sidebar"] > *, ${full} [data-slot="main.conversation"] > *,
+      ${full} :has(> [data-slot="sidebar"], > [data-slot="main"]),
+      ${full} > [class*="_centerCol"]:has(> [class*="_mainPanel"] > [data-slot="main"]),
+      ${full} > [data-rightbar-col], ${full} > [data-rightbar-col] [data-sidebar-right-panel] [data-dockkit-pane][data-dockkit-content],
+      ${task}, ${task} > aside`, TRANSPARENT],
+      [`:is(${full}, ${left}) [data-slot="sidebar.workspaces"] > *`, { ...TRANSPARENT, "--dsw-specific-sidebar-fill": "transparent" }],
+      [`${sidebar} [class*="_scrollRegion"] > span[class*="_scrollFade"][aria-hidden="true"]`, { "background-image": "none" }],
+      [`${sidebar} button[class*="_newSession"], ${right}[data-dockkit-content],
+      ${right} [data-dockkit-strip] [data-dockkit-tab], ${right} [data-slot="sidebar.right.pane.tab"] > *`, TRANSPARENT],
+      [`${trace}, ${trace} > [role="toolbar"], ${trace} > section > div:first-child,
+      ${trace} [data-trajectory-scroll], ${trace} :has(> [data-trajectory-scroll]),
+      ${trace} [data-trajectory-scroll] > table, ${trace} aside:has(#trajectory-detail-panel)`, TRANSPARENT],
+      [`${layout} [data-chat-node-key]`, TRANSPARENT],
+      [`${messages2} ${CHROME}, ${layout} [data-composer-seat][data-conversation-region="composer"]`, CLEAR],
+      [`${messages2} ${GLASS}`, GLASS_FILL],
+      [`${messages2} ${GLASS} ${GLASS}`, NESTED],
+      [`[data-dsh-plugin-surface="${owner}-clear"]`, CLEAR],
+      [`[data-dsh-plugin-surface="${owner}-glass"]`, GLASS_FILL],
+      [`[data-dsh-plugin-surface="${owner}-nested"]`, NESTED],
+      [composer, { ...NESTED, isolation: "isolate" }],
+      [`${composer}[data-trigger-menu]`, {
+        "--dsw-menu-surface-fill": "transparent",
+        "--dsw-menu-backdrop-filter": "none",
+        "--dsw-specific-menu": "transparent"
+      }],
+      [`${composer} button[class*="_add"][aria-haspopup="listbox"]`, { ...TRANSPARENT, "backdrop-filter": "none" }],
+      [settings, {
+        "background-color": "color-mix(in srgb, var(--dsw-alias-bg-layer-2) 30%, transparent)",
+        "--dsw-alias-settings-card-fill": "color-mix(in srgb, var(--dsw-alias-bg-layer-2) 20%, transparent)",
+        "backdrop-filter": "none",
+        isolation: "isolate"
+      }],
+      [`body > [role="presentation"] > [aria-hidden="true"]:has(+ ${settings})`, { ...TRANSPARENT, "backdrop-filter": "none" }],
+      [`html[data-dsh-settings-open="${owner}"] [data-slot="main"]`, { visibility: "hidden", "--dsh-background-image-visibility": "visible" }]
+    ];
+  }
+  function createSurfaces(document2, owner) {
+    const rules = rulesFor(owner);
+    const style = document2.createElement("style");
+    style.setAttribute("data-dsh-background-styles", owner);
+    style.setAttribute("data-dsh-background-owner", owner);
+    style.textContent = `
+    [data-dsh-background-layer][data-dsh-background-owner="${owner}"] {
+      position: absolute; inset: 0; z-index: -1; overflow: hidden;
+      pointer-events: none !important; user-select: none !important;
+      visibility: var(--dsh-background-image-visibility, inherit); border-radius: inherit;
+    }
+    [data-dsh-background-plane][data-dsh-background-owner="${owner}"] {
+      position: absolute; inset: 0; opacity: 0; background-repeat: no-repeat;
+      pointer-events: none !important; visibility: var(--dsh-background-image-visibility, inherit);
+    }
+    html[data-windows-titlebar] [data-dsh-background-caption-frame="${owner}"]::before {
+      background-color: transparent !important;
+    }
+  ` + rules.map(([selector, declarations]) => `${selector} {${Object.entries(declarations).map(([property, value]) => `${property}: ${value} !important;`).join(" ")}}`).join("\n");
+    const saved = /* @__PURE__ */ new Map();
+    function reconcile(node, restore = false) {
+      const inline = node.style;
+      const before = saved.get(node) ?? /* @__PURE__ */ new Map();
+      const desired = /* @__PURE__ */ new Map();
+      if (!restore && node.isConnected) {
+        for (const [selector, styles] of rules) {
+          const important = Object.keys(styles).filter((property) => before.has(property) || inline.getPropertyPriority(property) === "important");
+          if (important.length && node.matches(selector)) {
+            for (const property of important) desired.set(property, styles[property]);
+          }
+        }
+      }
+      for (const [property, original] of before) {
+        if (inline.getPropertyValue(property) !== original.applied || inline.getPropertyPriority(property) !== original.priority) {
+          before.delete(property);
+          if (inline.getPropertyPriority(property) !== "important") desired.delete(property);
+        } else if (!desired.has(property)) {
+          inline.setProperty(property, original.value, "important");
+          before.delete(property);
+        }
+      }
+      for (const [property, value] of desired) {
+        const existing = inline.getPropertyValue(property);
+        if (existing === value) continue;
+        const original = before.get(property)?.value ?? existing;
+        inline.setProperty(property, value, "important");
+        before.set(property, { value: original, applied: inline.getPropertyValue(property), priority: inline.getPropertyPriority(property) });
+      }
+      if (before.size) saved.set(node, before);
+      else saved.delete(node);
+    }
+    return {
+      style,
+      has: (element) => saved.has(element),
+      restore: (element) => reconcile(element, true),
+      update(roots) {
+        const candidates = new Set(roots ? [] : saved.keys());
+        for (const root of roots ?? [document2.documentElement]) {
+          if (root.matches('[style*="!"]') || root instanceof document2.defaultView.HTMLElement && saved.has(root)) candidates.add(root);
+          for (const node of root.querySelectorAll('[style*="!"]')) candidates.add(node);
+        }
+        for (const node of candidates) {
+          if (node instanceof document2.defaultView.HTMLElement && !node.hasAttribute("data-dsh-background-owner")) reconcile(node);
+        }
+      },
+      dispose() {
+        for (const node of saved.keys()) reconcile(node, true);
+        style.remove();
+      }
+    };
   }
 
   // src/renderer.ts
@@ -725,897 +1417,584 @@ ${issues.join("\n")}`);
     chat: '[data-dsh-background-region="chat"], [data-slot="main.conversation"] > *',
     sidebar: '[data-dsh-background-region="sidebar"], [data-slot="sidebar"] > *'
   };
+  var RIGHT = "[data-sidebar-right-panel][data-sidebar-right-session][data-sidebar-right-open]";
+  var PANE = '[data-dockkit-host="dock"] > [data-dockkit-pane], [data-dockkit-empty] > [data-dockkit-pane]';
+  var HIDDEN = '[hidden], [aria-hidden="true"]';
+  var HOST_ATTRIBUTES = [
+    "data-slot",
+    "data-dsh-background-region",
+    "data-sidebar-right-panel",
+    "data-sidebar-right-session",
+    "data-sidebar-right-open",
+    "data-dockkit-pane",
+    "data-dockkit-host",
+    "data-dockkit-empty"
+  ];
+  var FLOAT_ATTRIBUTES = [
+    "data-shortcut-modal",
+    "data-composer-seat",
+    "data-composer-card",
+    "data-conversation-region",
+    "data-trigger-menu",
+    "data-menu-material"
+  ];
+  var GEOMETRY_ATTRIBUTES = ["data-windows-titlebar", "data-fullscreen", "data-sidebar-collapsed"];
+  var PLUGIN_ATTRIBUTES = ["data-dsh-plugin", "role", "aria-selected", "aria-pressed", "contenteditable", "data-testid"];
+  var IMPORTANT = '[style*="!"]';
+  var STRUCTURAL_CHILD = '[data-trajectory-scroll], #trajectory-detail-panel, [data-code-block-banner], [data-slot="main"], [data-slot="sidebar"]';
   var nextOwnerId = 0;
-  function saveStyle(element, property) {
-    return {
-      property,
-      value: element.style.getPropertyValue(property),
-      priority: element.style.getPropertyPriority(property)
+  function enabled(config, name) {
+    return config.enabled && config[name].enabled && config[name].images.length > 0;
+  }
+  function markHost(host, marker, owner) {
+    const original = host.getAttribute(marker);
+    const computed = host.ownerDocument.defaultView.getComputedStyle(host);
+    const saved = /* @__PURE__ */ new Map();
+    function apply(property, value) {
+      saved.set(property, [host.style.getPropertyValue(property), host.style.getPropertyPriority(property)]);
+      host.style.setProperty(property, value, "important");
+    }
+    if (computed.position === "static" || computed.position === "") apply("position", "relative");
+    if (computed.isolation !== "isolate") apply("isolation", "isolate");
+    host.setAttribute(marker, owner);
+    return () => {
+      if (original === null || original === owner) host.removeAttribute(marker);
+      else host.setAttribute(marker, original);
+      for (const [property, [value, priority]] of saved) host.style.setProperty(property, value, priority);
     };
   }
-  function restoreStyles(element, saved) {
-    for (const style of saved) {
-      if (style.value === "") element.style.removeProperty(style.property);
-      else element.style.setProperty(style.property, style.value, style.priority);
-    }
-  }
-  function imageCssUrl(source) {
-    return `url("${source.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/[\r\n\f]/g, "")}")`;
-  }
-  function mountBackgrounds(document2, initialConfig, selectors = {}) {
+  function mountBackgrounds(document2, initialConfig, selectors = {}, options = {}) {
     const window2 = document2.defaultView;
     if (!window2) throw new Error("Backgrounds require a document attached to a browser window");
-    let config = normalizeConfig(initialConfig);
-    let disposed = false;
-    let pendingReconcile = false;
-    const ownerId = `dsh-background-${++nextOwnerId}`;
-    const resolvedSelectors = { ...DEFAULT_SELECTORS, ...selectors };
+    const resolved = { ...DEFAULT_SELECTORS, ...selectors };
+    const hostAttributes = new Set(HOST_ATTRIBUTES);
     for (const name of REGION_NAMES) {
-      const selector = resolvedSelectors[name];
-      if (typeof selector !== "string" || selector.trim() === "") {
+      const selector = resolved[name];
+      if (typeof selector !== "string" || !selector.trim()) {
         throw new Error(`Invalid background selector for ${name}: expected a nonempty CSS selector`);
       }
       try {
-        document2.querySelectorAll(selector);
+        document2.querySelector(selector);
       } catch {
         throw new Error(`Invalid background selector for ${name}: ${selector}`);
       }
+      if (selector.includes("#")) hostAttributes.add("id");
+      if (selectors[name]?.includes(".")) hostAttributes.add("class");
+      for (const [, attribute] of selector.matchAll(/\[([\w-]+)/g)) hostAttributes.add(attribute);
     }
-    const styleElement = document2.createElement("style");
-    styleElement.setAttribute("data-dsh-background-styles", ownerId);
-    styleElement.setAttribute("data-dsh-background-owner", ownerId);
-    styleElement.textContent = `
-    [data-dsh-background-layer][data-dsh-background-owner="${ownerId}"] {
-      position: absolute; inset: 0; z-index: -1; overflow: hidden;
-      pointer-events: none !important; user-select: none !important;
-      visibility: var(--dsh-background-image-visibility, inherit);
-      border-radius: inherit;
+    let active;
+    let paused = false;
+    let disposed = false;
+    function update(input) {
+      if (disposed) throw new Error("Cannot update disposed background layers");
+      const config = normalizeConfig(input);
+      if (!REGION_NAMES.some((name) => enabled(config, name))) {
+        active?.dispose();
+        active = void 0;
+      } else if (active) active.update(config);
+      else active = mountActive(document2, config, resolved, hostAttributes, options, paused);
     }
-    [data-dsh-background-plane][data-dsh-background-owner="${ownerId}"] {
-      position: absolute; inset: 0; opacity: 0;
-      background-repeat: no-repeat; pointer-events: none !important;
-      visibility: var(--dsh-background-image-visibility, inherit);
-    }
-    html[data-windows-titlebar] [data-dsh-background-caption-frame="${ownerId}"]::before {
-      background-color: transparent !important;
-    }
-    [data-dsh-composer-surface="${ownerId}"] button[class*="_add"][aria-haspopup="listbox"] {
-      background-color: transparent !important;
-      backdrop-filter: none !important;
-    }
-  `;
-    const titlebar = createTitlebarBackgrounds(document2, ownerId, styleElement);
-    const composer = createComposerBackgrounds(document2, ownerId);
-    const regions = REGION_NAMES.map((name) => ({
-      name,
-      config: config[name],
-      imageIndex: initialIndex(config[name]),
-      mounts: /* @__PURE__ */ new Map(),
-      timer: void 0
-    }));
+    update(initialConfig);
+    return {
+      update,
+      next(name) {
+        active?.next(name);
+      },
+      select(name, index) {
+        active?.select(name, index);
+      },
+      setPaused(value) {
+        paused = value;
+        active?.setPaused(value);
+      },
+      dispose() {
+        disposed = true;
+        active?.dispose();
+        active = void 0;
+      }
+    };
+  }
+  function mountActive(document2, config, resolved, hostAttributes, options, paused) {
+    const window2 = document2.defaultView;
+    const owner = `dsh-background-${++nextOwnerId}`;
+    const hostSelector = [...Object.values(resolved), RIGHT, "[data-dockkit-pane]", "[data-shell-overlay]"].join(", ");
+    const attributes = /* @__PURE__ */ new Set([
+      ...hostAttributes,
+      ...FLOAT_ATTRIBUTES,
+      ...GEOMETRY_ATTRIBUTES,
+      ...PLUGIN_ATTRIBUTES,
+      "class",
+      "style",
+      "hidden",
+      "aria-hidden",
+      "data-shell-overlay",
+      "data-chat-node-key",
+      "data-context-injection-body",
+      "data-system-prompt-body",
+      "data-variant",
+      "data-message-attachments",
+      "data-presented-file",
+      "data-read",
+      "data-diff",
+      "data-terminal",
+      "data-search",
+      "data-web",
+      "data-code-block-banner",
+      "data-code-block-content",
+      "data-trajectory-scroll",
+      "data-conversation-composer-overlay",
+      "id"
+    ]);
+    const watch = { childList: true, subtree: true, attributeFilter: [...attributes] };
+    let disposed = false;
+    let frame;
+    let dirty = 0;
+    const inlineRoots = /* @__PURE__ */ new Set();
+    const surfaces = createSurfaces(document2, owner);
+    const plugins = createPluginSurfaces(document2, owner, surfaces.restore);
+    const titlebar = createTitlebarBackgrounds(document2, owner, surfaces.style, queueGeometry);
+    const composer = createComposerBackgrounds(document2, owner, () => queue(32 /* Projection */));
+    const restoreHosts = /* @__PURE__ */ new Map();
+    const regions = new Map(REGION_NAMES.map((name) => [name, player(name)]));
     const rightRegions = /* @__PURE__ */ new Map();
-    const transparentSurfaces = /* @__PURE__ */ new Map();
-    function randomIndex(region) {
-      return region.images.length > 1 ? Math.floor(Math.random() * region.images.length) : 0;
+    function player(name, right = false) {
+      const carousel = createCarousel(window2, config[name], right ? config.sidebar.right : void 0, (mount) => {
+        titlebar.sync(mount);
+        composer.sync(mount);
+      }, options);
+      carousel.setPaused(paused || document2.hidden);
+      return carousel;
     }
-    function initialIndex(region) {
-      return region.random ? randomIndex(region) : 0;
-    }
-    function enabled(region) {
-      return config.enabled && region.config.enabled && region.config.images.length > 0;
+    function visibility() {
+      for (const region of [...regions.values(), ...rightRegions.values()]) region.setPaused(paused || document2.hidden);
     }
     function owned(node) {
-      let element = node.nodeType === 1 ? node : node.parentElement;
-      while (element) {
-        if (element.getAttribute("data-dsh-background-owner") === ownerId) return true;
-        element = element.parentElement;
+      return node.hasAttribute("data-dsh-background-owner");
+    }
+    function hosts(root, selector, visible = false) {
+      const result = /* @__PURE__ */ new Set();
+      for (const node of root.querySelectorAll(selector)) {
+        if (node instanceof window2.HTMLElement && !owned(node) && (!visible || !node.closest(HIDDEN))) result.add(node);
       }
-      return false;
+      return result;
     }
-    function stopTimer(region) {
-      if (region.timer !== void 0) window2.clearInterval(region.timer);
-      region.timer = void 0;
-    }
-    function applyPlane(plane, region) {
-      const base = region.config;
-      const override = base.styles[region.imageIndex];
-      const blur = override?.blur ?? base.blur;
-      plane.style.backgroundImage = imageCssUrl(base.images[region.imageIndex]);
-      plane.style.backgroundSize = region.layoutOverrides?.size ?? override?.size ?? base.size;
-      plane.style.backgroundPosition = region.layoutOverrides?.position ?? override?.position ?? base.position;
-      plane.style.filter = blur === 0 ? "none" : `blur(${blur}px)`;
-      plane.style.inset = blur === 0 ? "0px" : `${-Math.ceil(blur * 2)}px`;
-      plane.style.transition = `opacity ${base.transition}s ease`;
-      return override?.opacity ?? base.opacity;
-    }
-    function renderImage(mount, region, animate) {
-      const source = region.config.images[region.imageIndex];
-      if (!animate || mount.image === source || region.config.transition === 0) {
-        const active = mount.planes[mount.activePlane];
-        const inactive = mount.planes[mount.activePlane === 0 ? 1 : 0];
-        inactive.style.opacity = "0";
-        active.style.opacity = String(applyPlane(active, region));
-      } else {
-        const previous = mount.planes[mount.activePlane];
-        const nextPlane = mount.activePlane === 0 ? 1 : 0;
-        const next = mount.planes[nextPlane];
-        next.style.opacity = "0";
-        const opacity = applyPlane(next, region);
-        previous.style.transition = `opacity ${region.config.transition}s ease`;
-        void next.offsetWidth;
-        previous.style.opacity = "0";
-        next.style.opacity = String(opacity);
-        mount.activePlane = nextPlane;
-      }
-      mount.image = source;
-      titlebar.sync(mount);
-      composer.sync(mount);
-    }
-    function ensureTimer(region) {
-      const shouldRotate = enabled(region) && region.mounts.size > 0 && region.config.images.length > 1 && region.config.interval > 0;
-      if (!shouldRotate) {
-        stopTimer(region);
-        return;
-      }
-      if (region.timer !== void 0) return;
-      region.timer = window2.setInterval(() => {
-        if (disposed) return;
-        const count = region.config.images.length;
-        if (region.config.random) {
-          const offset = 1 + Math.floor(Math.random() * (count - 1));
-          region.imageIndex = (region.imageIndex + offset) % count;
-        } else region.imageIndex = (region.imageIndex + 1) % count;
-        for (const mount of region.mounts.values()) renderImage(mount, region, true);
-      }, region.config.interval * 1e3);
-    }
-    function removeMount(region, mount) {
-      region.mounts.delete(mount.host);
-      titlebar.remove(mount);
-      mount.layer.remove();
-      restoreStyles(mount.host, mount.savedStyles);
-    }
-    function addMount(region, host) {
-      const savedStyles = [];
-      const computed = window2.getComputedStyle(host);
-      if (computed.position === "static" || computed.position === "") {
-        savedStyles.push(saveStyle(host, "position"));
-        host.style.setProperty("position", "relative", "important");
-      }
-      if (computed.isolation !== "isolate") {
-        savedStyles.push(saveStyle(host, "isolation"));
-        host.style.setProperty("isolation", "isolate", "important");
-      }
-      const layer = document2.createElement("div");
-      layer.setAttribute("data-dsh-background-layer", region.name);
-      layer.setAttribute("data-dsh-background-owner", ownerId);
-      layer.setAttribute("aria-hidden", "true");
-      if (region.name === "fullscreen") layer.style.position = "fixed";
-      if (region.name === "sidebar") {
-        layer.style.backgroundColor = "var(--dsw-specific-sidebar-fill, var(--dsw-alias-bg-base, Canvas))";
-      }
-      const planes = [document2.createElement("div"), document2.createElement("div")];
-      planes.forEach((plane, index) => {
-        plane.setAttribute("data-dsh-background-plane", String(index));
-        plane.setAttribute("data-dsh-background-owner", ownerId);
-        layer.append(plane);
-      });
-      host.prepend(layer);
-      const mount = { host, layer, planes, activePlane: 0, image: "", savedStyles };
-      region.mounts.set(host, mount);
-      renderImage(mount, region, false);
-    }
-    function reconcileMounts(region, desired) {
-      for (const mount of [...region.mounts.values()]) {
-        if (!desired.has(mount.host) || !mount.layer.isConnected) removeMount(region, mount);
+    function reconcile(region, name, desired, right = false) {
+      for (const mount of region.mounts.values()) {
+        if (desired.has(mount.host) && mount.layer.parentElement === mount.host) continue;
+        titlebar.remove(mount);
+        mount.layer.remove();
+        restoreHosts.get(mount)();
+        restoreHosts.delete(mount);
+        region.detach(mount);
       }
       for (const host of desired) {
-        if (!region.mounts.has(host)) addMount(region, host);
-      }
-      ensureTimer(region);
-    }
-    function reconcileRightSidebars() {
-      const desiredPanels = /* @__PURE__ */ new Set();
-      const sidebar = regions.find((region) => region.name === "sidebar");
-      if (enabled(sidebar)) {
-        for (const panel of document2.querySelectorAll("[data-sidebar-right-panel][data-sidebar-right-session]")) {
-          if (panel instanceof window2.HTMLElement && !owned(panel) && panel.hasAttribute("data-sidebar-right-open") && panel.closest('[hidden], [aria-hidden="true"]') === null) {
-            desiredPanels.add(panel);
-          }
+        if (region.mounts.has(host)) continue;
+        const layer = document2.createElement("div");
+        layer.setAttribute("data-dsh-background-layer", name);
+        layer.setAttribute("data-dsh-background-owner", owner);
+        layer.setAttribute("aria-hidden", "true");
+        if (name === "fullscreen") layer.style.position = "fixed";
+        if (name === "sidebar") {
+          layer.style.backgroundColor = "var(--dsw-specific-sidebar-fill, var(--dsw-alias-bg-base, Canvas))";
         }
+        const planes = [document2.createElement("div"), document2.createElement("div")];
+        planes.forEach((plane, index) => {
+          plane.setAttribute("data-dsh-background-plane", String(index));
+          plane.setAttribute("data-dsh-background-owner", owner);
+          plane.style.opacity = "0";
+          layer.append(plane);
+        });
+        const mount = { host, layer, planes };
+        restoreHosts.set(mount, markHost(host, `data-dsh-background-${right ? "right" : name}`, owner));
+        host.prepend(layer);
+        region.attach(mount);
       }
+    }
+    function layout() {
+      if (!surfaces.style.isConnected) (document2.head ?? document2.documentElement).append(surfaces.style);
+      for (const [name, region] of regions) {
+        reconcile(region, name, enabled(config, name) ? hosts(document2, resolved[name]) : /* @__PURE__ */ new Set());
+      }
+      const panels = enabled(config, "sidebar") ? hosts(document2, RIGHT, true) : /* @__PURE__ */ new Set();
       for (const [panel, region] of rightRegions) {
-        if (desiredPanels.has(panel)) continue;
-        stopTimer(region);
-        for (const mount of [...region.mounts.values()]) removeMount(region, mount);
+        if (panels.has(panel)) continue;
+        reconcile(region, "sidebar", /* @__PURE__ */ new Set());
         rightRegions.delete(panel);
       }
-      for (const panel of desiredPanels) {
-        let region = rightRegions.get(panel);
-        if (!region) {
-          region = {
-            name: "sidebar",
-            config: sidebar.config,
-            imageIndex: randomIndex(sidebar.config),
-            layoutOverrides: config.sidebar.right,
-            mounts: /* @__PURE__ */ new Map(),
-            timer: void 0
-          };
-          rightRegions.set(panel, region);
-        }
-        const desired = /* @__PURE__ */ new Set();
-        for (const host of panel.querySelectorAll('[data-dockkit-host="dock"] > [data-dockkit-pane], [data-dockkit-empty] > [data-dockkit-pane]')) {
-          if (host instanceof window2.HTMLElement && !owned(host) && host.closest('[hidden], [aria-hidden="true"]') === null) {
-            desired.add(host);
-          }
-        }
-        reconcileMounts(region, desired);
+      const captions = [...regions.get("sidebar").mounts.values()].map((mount) => ({ mount, side: "left" }));
+      for (const panel of panels) {
+        const region = rightRegions.get(panel) ?? player("sidebar", true);
+        rightRegions.set(panel, region);
+        reconcile(region, "sidebar", hosts(panel, PANE, true), true);
+        for (const mount of region.mounts.values()) captions.push({ mount, side: "right", panel });
+      }
+      titlebar.update([...regions.get("fullscreen").mounts.keys()], captions);
+    }
+    function flush() {
+      frame = void 0;
+      const work = dirty;
+      dirty = 0;
+      observer.disconnect();
+      try {
+        if (work & 16 /* Mounts */) layout();
+        else if (work & 1 /* Geometry */) titlebar.refresh();
+        const mounts = [...regions.values(), ...rightRegions.values()].flatMap((region) => [...region.mounts.values()]);
+        if (work & (16 /* Mounts */ | 8 /* Floating */)) composer.update(mounts);
+        else if (work & (1 /* Geometry */ | 32 /* Projection */)) composer.refresh();
+        if (work & (16 /* Mounts */ | 4 /* Plugins */)) plugins.update(mounts.map((mount) => mount.host));
+        if (work & (16 /* Mounts */ | 8 /* Floating */ | 4 /* Plugins */)) surfaces.update();
+        else if (work & 2 /* Inline */) surfaces.update(inlineRoots);
+        inlineRoots.clear();
+      } finally {
+        if (!disposed) observer.observe(document2, watch);
       }
     }
-    function reconcileTransparentSurfaces() {
-      const desired = /* @__PURE__ */ new Map();
-      const transparentBackground = { "background-color": "transparent" };
-      const glassBlocks = /* @__PURE__ */ new Set();
-      const clearBlockBackground = { ...transparentBackground, "background-image": "none" };
-      const conversationContent = '[data-slot="conversation.chat.flow"], [data-chat-node-key], [data-slot="conversation.chat.node"]';
-      function addSidebarControls(host) {
-        for (const fade of host.querySelectorAll('[class*="_scrollRegion"] > span[class*="_scrollFade"][aria-hidden="true"]')) {
-          if (fade instanceof window2.HTMLElement && !owned(fade)) desired.set(fade, { "background-image": "none" });
-        }
-        for (const button of host.querySelectorAll('button[class*="_newSession"]')) {
-          if (button instanceof window2.HTMLElement && !owned(button)) desired.set(button, transparentBackground);
-        }
-      }
-      function addWorkspaceSurfaces(host) {
-        for (const surface of host.querySelectorAll('[data-slot="sidebar.workspaces"] > *')) {
-          if (!(surface instanceof window2.HTMLElement) || owned(surface)) continue;
-          desired.set(surface, { ...transparentBackground, "--dsw-specific-sidebar-fill": "transparent" });
-        }
-      }
-      const fullscreen = regions[0];
-      if (enabled(fullscreen)) {
-        for (const mount of fullscreen.mounts.values()) {
-          desired.set(mount.host, transparentBackground);
-          for (const surface of mount.host.querySelectorAll('[data-slot="sidebar"] > *, [data-slot="main.conversation"] > *')) {
-            if (surface instanceof window2.HTMLElement && !owned(surface)) desired.set(surface, transparentBackground);
-          }
-          for (const slot of mount.host.querySelectorAll('[data-slot="sidebar"], [data-slot="main"]')) {
-            const column = slot.parentElement;
-            if (column instanceof window2.HTMLElement && mount.host.contains(column)) desired.set(column, transparentBackground);
-          }
-          for (const surface of mount.host.querySelectorAll([
-            ':scope > [class*="_centerCol"]:has(> [class*="_mainPanel"] > [data-slot="main"])',
-            ":scope > [data-rightbar-col]",
-            ":scope > [data-rightbar-col] [data-sidebar-right-panel] [data-dockkit-pane][data-dockkit-content]"
-          ].join(", "))) {
-            if (surface instanceof window2.HTMLElement && !owned(surface)) desired.set(surface, transparentBackground);
-          }
-          for (const page of mount.host.querySelectorAll('[data-slot="main"] > [data-testid="task-manager-page"]')) {
-            if (!(page instanceof window2.HTMLElement) || owned(page)) continue;
-            desired.set(page, transparentBackground);
-            for (const detail of page.querySelectorAll(":scope > aside")) {
-              if (detail instanceof window2.HTMLElement) desired.set(detail, transparentBackground);
-            }
-          }
-          addWorkspaceSurfaces(mount.host);
-          for (const host of mount.host.querySelectorAll('[data-slot="sidebar"] > *')) {
-            if (host instanceof window2.HTMLElement) addSidebarControls(host);
-          }
-        }
-      }
-      const sidebar = regions.find((region) => region.name === "sidebar");
-      if (enabled(sidebar)) {
-        for (const mount of sidebar.mounts.values()) {
-          addWorkspaceSurfaces(mount.host);
-          addSidebarControls(mount.host);
-        }
-      }
-      const chat = regions.find((region) => region.name === "chat");
-      for (const trajectory of document2.querySelectorAll('[data-slot="conversation.view"] > [data-conversation-composer-overlay]:has([data-trajectory-scroll])')) {
-        if (!(trajectory instanceof window2.HTMLElement) || owned(trajectory)) continue;
-        const background = [chat, fullscreen].find((region) => enabled(region) && [...region.mounts.keys()].some((host) => host.contains(trajectory)));
-        if (!background) continue;
-        desired.set(trajectory, transparentBackground);
-        for (const surface of trajectory.querySelectorAll(':scope > [role="toolbar"], :scope > section > div:first-child')) {
-          if (surface instanceof window2.HTMLElement) desired.set(surface, transparentBackground);
-        }
-        for (const scroll of trajectory.querySelectorAll("[data-trajectory-scroll]")) {
-          if (!(scroll instanceof window2.HTMLElement)) continue;
-          desired.set(scroll, transparentBackground);
-          const split = scroll.parentElement;
-          if (split instanceof window2.HTMLElement && trajectory.contains(split)) desired.set(split, transparentBackground);
-          for (const table of scroll.querySelectorAll(":scope > table")) {
-            if (table instanceof window2.HTMLElement) desired.set(table, transparentBackground);
-          }
-        }
-        const detail = trajectory.querySelector("#trajectory-detail-panel")?.closest("aside");
-        if (detail instanceof window2.HTMLElement && trajectory.contains(detail)) desired.set(detail, transparentBackground);
-      }
-      for (const region of rightRegions.values()) {
-        for (const mount of region.mounts.values()) {
-          if (mount.host.hasAttribute("data-dockkit-content")) desired.set(mount.host, transparentBackground);
-          for (const tab of mount.host.querySelectorAll("[data-dockkit-strip] [data-dockkit-tab]")) {
-            if (tab instanceof window2.HTMLElement && !owned(tab)) desired.set(tab, transparentBackground);
-          }
-          for (const surface of mount.host.querySelectorAll('[data-slot="sidebar.right.pane.tab"] > *')) {
-            if (surface instanceof window2.HTMLElement && !owned(surface)) desired.set(surface, transparentBackground);
-          }
-        }
-      }
-      for (const region of [fullscreen, chat, ...rightRegions.values()]) {
-        for (const mount of region.mounts.values()) {
-          for (const seat of mount.host.querySelectorAll('[data-composer-seat][data-conversation-region="composer"]')) {
-            if (!(seat instanceof window2.HTMLElement) || owned(seat)) continue;
-            desired.set(seat, clearBlockBackground);
-          }
-          for (const shell of mount.host.querySelectorAll("[data-chat-node-key]")) {
-            if (shell instanceof window2.HTMLElement && !owned(shell)) desired.set(shell, transparentBackground);
-          }
-          for (const surface of mount.host.querySelectorAll([
-            '[class*="_userStack"] > [class*="_bubble"]',
-            "[data-context-injection-body]",
-            "[data-system-prompt-body]",
-            '[data-variant="others"] pre[class*="_body"]',
-            '[data-message-attachments] > [class*="_fileCard"]',
-            '[class*="_markdown"] :not(pre) > code',
-            '[class*="_markdown"] pre',
-            '[class*="_markdown"] blockquote',
-            '[class*="_markdown"] [class*="_tableScroll"]',
-            "[data-presented-file]",
-            ".md-code-block",
-            "[data-read]",
-            "[data-diff]",
-            "[data-terminal]",
-            "[data-search]",
-            "[data-web]"
-          ].join(", "))) {
-            if (surface instanceof window2.HTMLElement && !owned(surface) && surface.closest(conversationContent)) glassBlocks.add(surface);
-          }
-          for (const surface of mount.host.querySelectorAll([
-            ".md-code-block > :has(> [data-code-block-banner])",
-            ".md-code-block [data-code-block-banner]",
-            ".md-code-block [data-code-block-content]",
-            ".md-code-block pre",
-            ".md-code-block pre > code",
-            "[data-read] > [data-code-block-banner]",
-            "[data-diff] > [data-code-block-banner]",
-            '[data-terminal] button[class*="_copyButton"]',
-            '[data-search] > [class*="_header"]',
-            '[class*="_markdown"] [class*="_tableScroll"] :is(table, thead, tbody, tr, th, td)'
-          ].join(", "))) {
-            if (surface instanceof window2.HTMLElement && !owned(surface) && surface.closest(conversationContent)) desired.set(surface, clearBlockBackground);
-          }
-        }
-      }
-      for (const block of glassBlocks) {
-        let parent = block.parentElement;
-        while (parent && !glassBlocks.has(parent)) parent = parent.parentElement;
-        desired.set(block, {
-          ...clearBlockBackground,
-          // Nested blocks already see the outer block's glass; never compound it.
-          "backdrop-filter": parent ? "none" : "blur(6px)"
-        });
-      }
-      if ([...regions, ...rightRegions.values()].some((region) => enabled(region) && region.mounts.size > 0)) {
-        let settingsOpen = false;
-        for (const panel of document2.querySelectorAll('[data-shortcut-modal="settings"]')) {
-          if (!(panel instanceof window2.HTMLElement) || owned(panel)) continue;
-          settingsOpen = true;
-          desired.set(panel, {
-            "background-color": "color-mix(in srgb, var(--dsw-alias-bg-layer-2) 30%, transparent)",
-            "--dsw-alias-settings-card-fill": "color-mix(in srgb, var(--dsw-alias-bg-layer-2) 20%, transparent)"
-          });
-          const overlay = panel.parentElement;
-          const mask = panel.previousElementSibling;
-          if (overlay?.parentElement === document2.body && overlay.getAttribute("role") === "presentation" && mask instanceof window2.HTMLElement && mask.getAttribute("aria-hidden") === "true") {
-            desired.set(mask, { "background-color": "transparent", "backdrop-filter": "none" });
-          }
-        }
-        if (settingsOpen) {
-          for (const main of document2.querySelectorAll('[data-slot="main"]')) {
-            if (!(main instanceof window2.HTMLElement) || owned(main)) continue;
-            desired.set(main, {
-              ...desired.get(main),
-              visibility: "hidden",
-              "--dsh-background-image-visibility": "visible"
-            });
-          }
-        }
-      }
-      const pluginHosts = [...regions, ...rightRegions.values()].flatMap((region) => [...region.mounts.keys()]);
-      for (const [surface, styles] of pluginSurfaceStyles(document2, pluginHosts, owned)) {
-        desired.set(surface, { ...desired.get(surface), ...styles });
-      }
-      for (const [surface, saved] of transparentSurfaces) {
-        const styles = desired.get(surface);
-        if (!styles) {
-          restoreStyles(surface, saved);
-          transparentSurfaces.delete(surface);
-        } else {
-          const removed = saved.filter((style) => !Object.hasOwn(styles, style.property));
-          if (removed.length > 0) {
-            restoreStyles(surface, removed);
-            transparentSurfaces.set(surface, saved.filter((style) => Object.hasOwn(styles, style.property)));
-          }
-        }
-      }
-      for (const [surface, styles] of desired) {
-        let saved = transparentSurfaces.get(surface);
-        if (!saved) {
-          saved = [];
-          transparentSurfaces.set(surface, saved);
-        }
-        for (const [property, value] of Object.entries(styles)) {
-          let original = saved.find((style) => style.property === property);
-          if (!original) {
-            original = saveStyle(surface, property);
-            saved.push(original);
-          }
-          if (original.appliedValue === value) continue;
-          surface.style.setProperty(property, value, "important");
-          original.appliedValue = value;
-        }
-      }
-    }
-    function reconcile() {
+    function queue(work) {
       if (disposed) return;
-      if (!styleElement.isConnected) (document2.head ?? document2.documentElement).append(styleElement);
-      for (const region of regions) {
-        const desired = /* @__PURE__ */ new Set();
-        if (enabled(region)) {
-          for (const host of document2.querySelectorAll(resolvedSelectors[region.name])) {
-            if (host instanceof window2.HTMLElement && !owned(host)) desired.add(host);
-          }
-        }
-        reconcileMounts(region, desired);
-      }
-      reconcileRightSidebars();
-      const fullscreen = regions.find((region) => region.name === "fullscreen");
-      const sidebar = regions.find((region) => region.name === "sidebar");
-      const captionSources = [...sidebar.mounts.values()].map((mount) => ({ mount, side: "left" }));
-      for (const [panel, region] of rightRegions) {
-        for (const mount of region.mounts.values()) captionSources.push({ mount, side: "right", panel });
-      }
-      titlebar.update([...fullscreen.mounts.keys()], captionSources);
-      reconcileTransparentSurfaces();
-      composer.update([...regions, ...rightRegions.values()].flatMap((region) => [...region.mounts.values()]));
+      dirty |= work;
+      if (frame === void 0) frame = window2.requestAnimationFrame(flush);
     }
-    function queueReconcile() {
-      if (pendingReconcile || disposed) return;
-      pendingReconcile = true;
-      void Promise.resolve().then(() => {
-        pendingReconcile = false;
-        reconcile();
-      });
+    function queueGeometry() {
+      if (restoreHosts.size) queue(1 /* Geometry */);
     }
-    function lostOwnedNode(node) {
-      if (titlebar.lostNode(node)) return true;
-      if (composer.lostNode(node)) return true;
-      if (node === styleElement && !styleElement.isConnected) return true;
-      for (const region of [...regions, ...rightRegions.values()]) {
-        for (const mount of region.mounts.values()) {
-          if (node === mount.layer && !mount.layer.isConnected) return true;
-        }
+    function includes(element, selector) {
+      return element.matches(selector) || element.childElementCount > 0 && !!element.querySelector(selector);
+    }
+    function checkInline(node) {
+      if (node instanceof window2.HTMLElement && surfaces.has(node) || includes(node, IMPORTANT)) {
+        inlineRoots.add(node);
+        queue(2 /* Inline */);
       }
-      return false;
+    }
+    function attribute(target, name) {
+      if (hostAttributes.has(name) || name === "data-shell-overlay" || (name === "hidden" || name === "aria-hidden") && (includes(target, RIGHT) || target.closest(RIGHT))) {
+        return queue(16 /* Mounts */);
+      }
+      if (!restoreHosts.size) return;
+      if (FLOAT_ATTRIBUTES.includes(name)) return queue(8 /* Floating */);
+      if (target === document2.documentElement || titlebar.tracks(target)) queueGeometry();
+      else if (composer.tracks(target)) queue(32 /* Projection */);
+      if (name === "data-dsh-plugin" || plugins.contains(target) || target.matches(PLUGIN_SEAT)) queue(4 /* Plugins */);
+      if (name === "style" && !target.matches(IMPORTANT) && !(target instanceof window2.HTMLElement && surfaces.has(target))) return;
+      if (name === "data-trajectory-scroll" || name === "id") {
+        const trajectory = target.closest("[data-conversation-composer-overlay]");
+        if (trajectory) checkInline(trajectory);
+      }
+      if (name === "data-code-block-banner" && target.parentElement) checkInline(target.parentElement);
+      checkInline(target);
+    }
+    function changed(target, node, removed) {
+      if (!(node instanceof window2.Element)) return;
+      if (owned(node)) {
+        if (!removed || node.isConnected) return;
+        if (node === surfaces.style || node.hasAttribute("data-dsh-background-layer") || titlebar.lostNode(node)) queue(16 /* Mounts */);
+        else if (composer.lostNode(node)) queue(8 /* Floating */);
+        return;
+      }
+      if (includes(node, hostSelector) || removed && [...restoreHosts.keys()].some((mount) => node.contains(mount.host))) {
+        return queue(16 /* Mounts */);
+      }
+      if (!restoreHosts.size) return;
+      if (target === document2.body && node.tagName === "SPAN") queueGeometry();
+      if (includes(node, FLOATING_SURFACES)) queue(8 /* Floating */);
+      else if (!(dirty & 32 /* Projection */) && composer.tracks(target)) queue(32 /* Projection */);
+      if (plugins.contains(target) || plugins.contains(node) || includes(node, PLUGIN_SEAT) || target.matches('[data-slot="main"], [data-slot="sidebar.right.pane.tab"]')) queue(4 /* Plugins */);
+      if (includes(node, STRUCTURAL_CHILD)) checkInline(target.closest("[data-conversation-composer-overlay]") ?? target);
+      checkInline(node);
     }
     const observer = new window2.MutationObserver((records) => {
       for (const record of records) {
-        if (owned(record.target)) continue;
-        if (record.type === "attributes") {
-          queueReconcile();
-          return;
-        }
-        const nodes = [...record.addedNodes, ...record.removedNodes];
-        if (nodes.some((node) => !owned(node) || lostOwnedNode(node))) {
-          queueReconcile();
-          return;
+        if (dirty & 16 /* Mounts */) break;
+        const target = record.target;
+        if (!(target instanceof window2.Element) || owned(target)) continue;
+        if (record.attributeName) attribute(target, record.attributeName);
+        else {
+          for (const node of record.addedNodes) changed(target, node, false);
+          for (const node of record.removedNodes) changed(target, node, true);
         }
       }
     });
-    reconcile();
-    observer.observe(document2, { childList: true, subtree: true, attributes: true });
+    function reconcileNow() {
+      if (frame !== void 0) window2.cancelAnimationFrame(frame);
+      dirty = 16 /* Mounts */;
+      flush();
+    }
+    reconcileNow();
+    document2.addEventListener("visibilitychange", visibility);
     return {
-      update(nextConfig) {
-        if (disposed) throw new Error("Cannot update disposed background layers");
-        const next = normalizeConfig(nextConfig);
-        for (const region of regions) {
-          stopTimer(region);
-          const currentImage = region.config.images[region.imageIndex];
-          region.config = next[region.name];
-          const retainedIndex = currentImage === void 0 ? -1 : region.config.images.indexOf(currentImage);
-          region.imageIndex = retainedIndex >= 0 ? retainedIndex : initialIndex(region.config);
-        }
-        for (const region of rightRegions.values()) {
-          stopTimer(region);
-          const currentImage = region.config.images[region.imageIndex];
-          region.config = next.sidebar;
-          region.layoutOverrides = next.sidebar.right;
-          const retainedIndex = currentImage === void 0 ? -1 : region.config.images.indexOf(currentImage);
-          region.imageIndex = retainedIndex >= 0 ? retainedIndex : randomIndex(region.config);
-        }
+      next(name) {
+        if (disposed) return;
+        const candidates = [regions.get(name), ...regions.values(), ...rightRegions.values()];
+        candidates.find((region) => region.rotatable)?.next();
+      },
+      select(name, index) {
+        if (!disposed) regions.get(name)?.select(index);
+      },
+      setPaused(value) {
+        if (disposed) return;
+        paused = value;
+        visibility();
+      },
+      update(next) {
+        const structural = REGION_NAMES.some((name) => enabled(config, name) !== enabled(next, name));
         config = next;
-        reconcile();
-        for (const region of [...regions, ...rightRegions.values()]) {
-          for (const mount of region.mounts.values()) renderImage(mount, region, false);
-        }
+        for (const [name, region] of regions) region.update(config[name]);
+        for (const region of rightRegions.values()) region.update(config.sidebar, config.sidebar.right);
+        if (structural) reconcileNow();
       },
       dispose() {
         if (disposed) return;
         disposed = true;
+        document2.removeEventListener("visibilitychange", visibility);
         observer.disconnect();
+        if (frame !== void 0) window2.cancelAnimationFrame(frame);
+        inlineRoots.clear();
         titlebar.dispose();
         composer.dispose();
-        for (const region of [...regions, ...rightRegions.values()]) {
-          stopTimer(region);
-          for (const mount of [...region.mounts.values()]) removeMount(region, mount);
-        }
+        plugins.clear();
+        surfaces.dispose();
+        for (const [name, region] of regions) reconcile(region, name, /* @__PURE__ */ new Set());
+        for (const region of rightRegions.values()) reconcile(region, "sidebar", /* @__PURE__ */ new Set());
         rightRegions.clear();
-        for (const [surface, saved] of transparentSurfaces) restoreStyles(surface, saved);
-        transparentSurfaces.clear();
-        styleElement.remove();
       }
     };
   }
 
-  // src/settings.ts
-  var LABELS = {
-    fullscreen: "\u5168\u5C40\u80CC\u666F",
-    chat: "\u804A\u5929\u533A\u57DF",
-    sidebar: "\u4FA7\u8FB9\u680F"
-  };
-  var CSS = `
-.dsh-bg-settings{font:inherit;color:inherit;width:100%;max-width:860px;box-sizing:border-box;padding:8px;line-height:1.6}
-.dsh-bg-settings *{box-sizing:border-box}
-.dsh-bg-settings [hidden]{display:none!important}
-.dsh-bg-settings h2{font-size:22px;margin:0 0 8px}.dsh-bg-settings p{margin:8px 0}
-.dsh-bg-settings .bg-muted{opacity:.72;font-size:13px}
-.dsh-bg-settings .bg-tabs,.dsh-bg-settings .bg-actions{display:flex;flex-wrap:wrap;gap:8px;margin:18px 0}
-.dsh-bg-settings button,.dsh-bg-settings input,.dsh-bg-settings select,.dsh-bg-settings textarea{font:inherit;color:inherit;border:1px solid color-mix(in srgb,currentColor 25%,transparent);border-radius:8px;background:transparent;padding:8px 12px}
-.dsh-bg-settings option{background:var(--dsw-alias-bg-layer-2,Canvas);color:inherit}
-.dsh-bg-settings button{cursor:pointer}.dsh-bg-settings button:hover{background:color-mix(in srgb,currentColor 8%,transparent)}
-.dsh-bg-settings button[aria-pressed=true],.dsh-bg-settings .bg-primary{background:#2563eb;color:#fff;border-color:#2563eb}
-.dsh-bg-settings button.bg-primary:hover,.dsh-bg-settings button[aria-pressed=true]:hover{background:#1d4ed8;color:#fff;border-color:#1d4ed8}
-.dsh-bg-settings button:focus-visible,.dsh-bg-settings input:focus-visible,.dsh-bg-settings textarea:focus-visible,.dsh-bg-settings select:focus-visible{outline:2px solid #60a5fa;outline-offset:2px}
-.dsh-bg-settings .bg-card{border:1px solid color-mix(in srgb,currentColor 18%,transparent);border-radius:12px;padding:16px;margin-bottom:16px}
-.dsh-bg-settings .bg-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px}
-.dsh-bg-settings .bg-field{display:flex;flex-direction:column;gap:6px;min-width:0}
-.dsh-bg-settings .bg-check{display:flex;align-items:center;gap:8px}.dsh-bg-settings .bg-check input{accent-color:#2563eb}
-.dsh-bg-settings .bg-url{display:flex;gap:8px;margin:12px 0}.dsh-bg-settings .bg-url input{flex:1;min-width:0}
-.dsh-bg-settings .bg-image{display:flex;align-items:center;gap:12px;margin:10px 0;padding:8px;border-radius:8px;background:color-mix(in srgb,currentColor 4%,transparent)}
-.dsh-bg-settings .bg-image img{width:84px;height:56px;object-fit:cover;border-radius:6px}.dsh-bg-settings .bg-image span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dsh-bg-settings textarea{width:100%;min-height:280px;font-family:ui-monospace,monospace;font-size:13px}
-.dsh-bg-settings [role=status]{min-height:24px;white-space:pre-wrap}.dsh-bg-settings [data-error=true]{color:#ef4444}
-.dsh-bg-settings summary{cursor:pointer;margin:12px 0}.dsh-bg-settings input[type=file]{max-width:100%}
-`;
-  function readFile(document2, file, asDataUrl) {
-    return new Promise((resolve, reject) => {
-      const Reader = document2.defaultView?.FileReader;
-      if (!Reader) return reject(new Error("\u5F53\u524D\u73AF\u5883\u4E0D\u652F\u6301\u6587\u4EF6\u5BFC\u5165\u3002"));
-      const reader = new Reader();
-      reader.onload = () => resolve(String(reader.result));
-      reader.onerror = () => reject(new Error(`\u65E0\u6CD5\u8BFB\u53D6 ${file.name}`));
-      if (asDataUrl) reader.readAsDataURL(file);
-      else reader.readAsText(file);
-    });
+  // src/storage.ts
+  var STORAGE_KEY = "dsh-background.config.v1";
+  function createConfigStore(window2) {
+    let current = createDefaultConfig();
+    let error;
+    let disposed = false;
+    let raw = null;
+    const listeners = /* @__PURE__ */ new Set();
+    try {
+      raw = window2.localStorage.getItem(STORAGE_KEY);
+      if (raw !== null) current = normalizeConfig(JSON.parse(raw));
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message : String(cause);
+    }
+    function notify() {
+      for (const listener of listeners) listener(normalizeConfig(current));
+    }
+    function onStorage(event) {
+      if (event.key !== STORAGE_KEY && event.key !== null) return;
+      try {
+        if (event.storageArea && event.storageArea !== window2.localStorage) return;
+        const latest = window2.localStorage.getItem(STORAGE_KEY);
+        if (latest === raw) return;
+        current = latest === null ? createDefaultConfig() : normalizeConfig(JSON.parse(latest));
+        raw = latest;
+      } catch {
+        return;
+      }
+      error = void 0;
+      notify();
+    }
+    function save(input) {
+      if (disposed) throw new Error("Background store disposed");
+      const next = normalizeConfig(input);
+      const json = JSON.stringify(next);
+      if (window2.localStorage.getItem(STORAGE_KEY) !== raw) {
+        throw new Error("Preferences changed in another window. Reload before saving.");
+      }
+      window2.localStorage.setItem(STORAGE_KEY, json);
+      current = next;
+      raw = json;
+      error = void 0;
+      notify();
+    }
+    window2.addEventListener("storage", onStorage);
+    return {
+      load() {
+        return { config: normalizeConfig(current), ...error ? { error } : {} };
+      },
+      save,
+      async migrate(media, editing) {
+        const original = current;
+        if (!REGION_NAMES.some((name) => original[name].images.some((url) => /^data:image\//i.test(url)))) return;
+        const created = /* @__PURE__ */ new Set();
+        try {
+          const next = await media.migrate(original, (source) => created.add(source));
+          if (!created.size || disposed || original !== current || editing()) return;
+          save(next);
+        } catch {
+        } finally {
+          const retained = new Set(REGION_NAMES.flatMap((name) => current[name].images));
+          await Promise.allSettled([...created].filter((source) => !retained.has(source)).map((source) => media.remove(source)));
+        }
+      },
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+      dispose() {
+        disposed = true;
+        window2.removeEventListener("storage", onStorage);
+        listeners.clear();
+      }
+    };
   }
-  function createSettingsPanel(document2, initialConfig, onSave) {
-    const root = document2.createElement("section");
-    root.className = "dsh-bg-settings";
-    root.setAttribute("aria-label", "\u80CC\u666F\u8BBE\u7F6E");
-    let draft = normalizeConfig(initialConfig);
-    let selected = "chat";
-    let status;
-    function el(tag, text) {
-      const element = document2.createElement(tag);
-      if (text !== void 0) element.textContent = text;
-      return element;
+
+  // src/application.ts
+  function sources(config) {
+    return new Set(REGION_NAMES.flatMap((region) => config[region].images));
+  }
+  function createApplication(window2, selectors = {}) {
+    const store = createConfigStore(window2);
+    const media = createMediaStore(window2);
+    const failures = /* @__PURE__ */ new Set();
+    const failureListeners = /* @__PURE__ */ new Set();
+    const staged = /* @__PURE__ */ new Set();
+    let saved = store.load().config;
+    let preview;
+    let frame;
+    let focused = "chat";
+    let visibilityOverride;
+    let paused = false;
+    let disposed = false;
+    function onFailure(source, failed) {
+      if (disposed || failures.has(source) === failed) return;
+      if (failed) failures.add(source);
+      else failures.delete(source);
+      for (const notify of failureListeners) notify();
     }
-    function message(text, isError = false) {
-      status.textContent = text;
-      status.dataset.error = String(isError);
-    }
-    function action(text, handler, primary = false) {
-      const button = el("button", text);
-      button.type = "button";
-      if (primary) button.className = "bg-primary";
-      button.addEventListener("click", handler);
-      return button;
-    }
-    function check(text, value, onChange) {
-      const label = el("label");
-      label.className = "bg-check";
-      const input = el("input");
-      input.type = "checkbox";
-      input.checked = value;
-      input.addEventListener("change", () => onChange(input.checked));
-      label.append(input, document2.createTextNode(text));
-      return label;
-    }
+    const renderer = mountBackgrounds(window2.document, saved, selectors, { media, onFailure });
     function render() {
-      root.replaceChildren();
-      const style = el("style", CSS);
-      root.append(style, el("h2", "\u80CC\u666F\u8BBE\u7F6E"), el("p", "\u4E3A\u5168\u5C40\u3001\u804A\u5929\uFF08\u542B\u8F68\u8FF9\uFF09\u548C\u4FA7\u8FB9\u680F\u8BBE\u7F6E\u56FE\u7247\u4E0E\u8F6E\u64AD\u3002\u4F1A\u8BDD\u5217\u8868\u6CBF\u7528\u4FA7\u8FB9\u680F\u80CC\u666F\uFF0C\u53F3\u4FA7\u5171\u7528\u56FE\u5E93\u3001\u72EC\u7ACB\u9009\u56FE\uFF0C\u5E76\u5355\u72EC\u8BBE\u7F6E\u7F29\u653E\u548C\u4F4D\u7F6E\u3002"));
-      root.append(check("\u542F\u7528\u80CC\u666F\u63D2\u4EF6", draft.enabled, (value) => {
-        draft.enabled = value;
-      }));
-      const tabs = el("div");
-      tabs.className = "bg-tabs";
-      tabs.setAttribute("aria-label", "\u80CC\u666F\u533A\u57DF");
-      for (const region of REGION_NAMES) {
-        const button = action(LABELS[region], () => {
-          selected = region;
-          render();
-        });
-        button.setAttribute("aria-pressed", String(selected === region));
-        button.dataset.region = region;
-        tabs.append(button);
+      if (frame !== void 0) window2.cancelAnimationFrame(frame);
+      frame = void 0;
+      if (disposed) return;
+      const config = preview?.config ?? saved;
+      if (config.enabled === visibilityOverride) visibilityOverride = void 0;
+      renderer.update(visibilityOverride === void 0 ? config : { ...config, enabled: visibilityOverride });
+      if (failures.size) {
+        const keep = sources(config);
+        for (const source of failures) if (!keep.has(source)) onFailure(source, false);
       }
-      root.append(tabs);
-      const config = draft[selected];
-      const card = el("div");
-      card.className = "bg-card";
-      card.append(el("h3", `${LABELS[selected]} \xB7 ${selected}`));
-      card.append(check("\u542F\u7528\u6B64\u533A\u57DF", config.enabled, (value) => {
-        config.enabled = value;
-      }));
-      const grid = el("div");
-      grid.className = "bg-grid";
-      function field(text, name, input, target = grid) {
-        const label = el("label");
-        label.className = "bg-field";
-        input.name = name;
-        label.append(el("span", text), input);
-        target.append(label);
-        return label;
-      }
-      function sizeFields(label, customLabel, name, value, onChange, target = grid) {
-        const choices = [
-          ["auto 100%", "\u9AD8\u5EA6\u94FA\u6EE1\uFF0C\u5BBD\u5EA6\u81EA\u9002\u5E94"],
-          ["100% auto", "\u5BBD\u5EA6\u94FA\u6EE1\uFF0C\u9AD8\u5EA6\u81EA\u9002\u5E94"],
-          ["cover", "\u7B49\u6BD4\u4F8B\u94FA\u6EE1\uFF08\u88C1\u526A\uFF09"],
-          ["contain", "\u5B8C\u6574\u663E\u793A\uFF08\u53EF\u80FD\u7559\u767D\uFF09"],
-          ["100% 100%", "\u6309\u5BBD\u9AD8\u94FA\u6EE1\uFF08\u62C9\u4F38\uFF09"],
-          ["custom", "\u81EA\u5B9A\u4E49\u5C3A\u5BF8"]
-        ];
-        const preset = el("select");
-        for (const [value2, text] of choices) {
-          const option = el("option", text);
-          option.value = value2;
-          preset.append(option);
-        }
-        preset.value = choices.some(([preset2]) => preset2 !== "custom" && preset2 === value) ? value : "custom";
-        field(label, `${name}Preset`, preset, target);
-        const custom = el("input");
-        custom.type = "text";
-        custom.value = value;
-        custom.placeholder = "120% auto / auto 100% / 480px auto";
-        const customField = field(customLabel, name, custom, target);
-        customField.hidden = preset.value !== "custom";
-        preset.addEventListener("change", () => {
-          customField.hidden = preset.value !== "custom";
-          if (preset.value === "custom") custom.focus();
-          else {
-            custom.value = preset.value;
-            onChange(preset.value);
-          }
-        });
-        custom.addEventListener("input", () => {
-          onChange(custom.value);
-        });
-      }
-      for (const [key, label, min, max, step] of [
-        ["opacity", "\u56FE\u7247\u4E0D\u900F\u660E\u5EA6\uFF080\u20131\uFF09", 0, 1, 0.05],
-        ["interval", "\u8F6E\u64AD\u95F4\u9694\uFF08\u79D2\uFF0C0 \u8868\u793A\u505C\u6B62\uFF09", 0, void 0, 1],
-        ["blur", "\u6A21\u7CCA\u7A0B\u5EA6\uFF08\u50CF\u7D20\uFF09", 0, void 0, 1],
-        ["transition", "\u5207\u6362\u8FC7\u6E21\uFF08\u79D2\uFF09", 0, void 0, 0.1]
-      ]) {
-        const input = el("input");
-        input.type = "number";
-        input.value = String(config[key]);
-        input.min = String(min);
-        if (max !== void 0) input.max = String(max);
-        input.step = String(step);
-        input.addEventListener("input", () => {
-          config[key] = input.value === "" ? NaN : Number(input.value);
-        });
-        field(label, key, input);
-      }
-      sizeFields(selected === "sidebar" ? "\u5DE6\u4FA7\u56FE\u7247\u7F29\u653E\u65B9\u5F0F" : "\u56FE\u7247\u7F29\u653E\u65B9\u5F0F", selected === "sidebar" ? "\u5DE6\u4FA7\u81EA\u5B9A\u4E49\u56FE\u7247\u5C3A\u5BF8" : "\u81EA\u5B9A\u4E49\u56FE\u7247\u5C3A\u5BF8", "size", config.size, (value) => {
-        config.size = value;
-      });
-      const position = el("input");
-      position.type = "text";
-      position.value = config.position;
-      position.placeholder = "center / right bottom";
-      position.addEventListener("input", () => {
-        config.position = position.value;
-      });
-      field(selected === "sidebar" ? "\u5DE6\u4FA7\u56FE\u7247\u4F4D\u7F6E" : "\u56FE\u7247\u4F4D\u7F6E", "position", position);
-      card.append(grid, check("\u968F\u673A\u64AD\u653E", config.random, (value) => {
-        config.random = value;
-      }));
-      if (selected === "sidebar") {
-        const right = draft.sidebar.right;
-        const layout = el("div");
-        layout.className = "bg-card";
-        layout.append(el("h3", "\u53F3\u4FA7\u9762\u677F\u56FE\u7247\u5E03\u5C40"));
-        const hint2 = el("p", "\u5171\u7528\u4FA7\u8FB9\u680F\u56FE\u5E93\uFF0C\u7F29\u653E\u548C\u4F4D\u7F6E\u72EC\u7ACB\u8BBE\u7F6E\u3002\u9ED8\u8BA4\u9AD8\u5EA6\u94FA\u6EE1\u3001\u5BBD\u5EA6\u6309\u56FE\u7247\u6BD4\u4F8B\u81EA\u9002\u5E94\uFF1B\u8D85\u51FA\u7EC4\u4EF6\u7684\u5BBD\u5EA6\u4F1A\u88C1\u5207\uFF0C\u5BBD\u5EA6\u4E0D\u8DB3\u65F6\u4E24\u4FA7\u7559\u767D\u3002");
-        hint2.className = "bg-muted";
-        layout.append(hint2);
-        const rightGrid = el("div");
-        rightGrid.className = "bg-grid";
-        sizeFields("\u53F3\u4FA7\u56FE\u7247\u7F29\u653E\u65B9\u5F0F", "\u53F3\u4FA7\u81EA\u5B9A\u4E49\u56FE\u7247\u5C3A\u5BF8", "right.size", right.size, (value) => {
-          right.size = value;
-        }, rightGrid);
-        const rightPosition = el("input");
-        rightPosition.type = "text";
-        rightPosition.value = right.position;
-        rightPosition.placeholder = "center / right bottom";
-        rightPosition.addEventListener("input", () => {
-          right.position = rightPosition.value;
-        });
-        field("\u53F3\u4FA7\u56FE\u7247\u4F4D\u7F6E", "right.position", rightPosition, rightGrid);
-        const rightActions = el("div");
-        rightActions.className = "bg-actions";
-        rightActions.append(action("\u6062\u590D\u53F3\u4FA7\u94FA\u6EE1", () => {
-          right.size = "auto 100%";
-          right.position = "center";
-          render();
-          message("\u53F3\u4FA7\u5DF2\u6062\u590D\u9AD8\u5EA6\u94FA\u6EE1\uFF0C\u4FDD\u5B58\u540E\u751F\u6548\u3002");
-        }));
-        layout.append(rightGrid, rightActions);
-        root.append(card, layout);
-      } else root.append(card);
-      const images = el("div");
-      images.className = "bg-card";
-      images.append(el("h3", `\u56FE\u7247\u5217\u8868\uFF08${config.images.length}\uFF09`));
-      const hint = el("p", "\u652F\u6301 HTTP(S) \u56FE\u7247\u5730\u5740\u6216\u5BFC\u5165\u672C\u5730\u56FE\u7247\u3002\u672C\u5730\u56FE\u7247\u4FDD\u5B58\u5728\u5F53\u524D\u6D4F\u89C8\u5668\u6216\u684C\u9762\u7AEF\uFF1B\u5EFA\u8BAE\u4F7F\u7528\u538B\u7F29\u540E\u7684\u56FE\u7247\u3002");
-      hint.className = "bg-muted";
-      images.append(hint);
-      const row = el("div");
-      row.className = "bg-url";
-      const url = el("input");
-      url.type = "url";
-      url.placeholder = "https://example.com/background.jpg";
-      url.setAttribute("aria-label", "\u56FE\u7247\u5730\u5740");
-      row.append(url, action("\u6DFB\u52A0\u56FE\u7247\u5730\u5740", () => {
-        try {
-          if (!url.value.trim()) throw new Error("\u8BF7\u8F93\u5165\u56FE\u7247\u5730\u5740\u3002");
-          const next = normalizeConfig({ ...draft, [selected]: { ...config, images: [...config.images, url.value.trim()] } });
-          draft = next;
-          render();
-          message("\u56FE\u7247\u5DF2\u6DFB\u52A0\uFF0C\u4FDD\u5B58\u540E\u751F\u6548\u3002");
-        } catch (cause) {
-          message(cause instanceof Error ? cause.message : String(cause), true);
-        }
-      }));
-      images.append(row);
-      const uploadLabel = el("label");
-      uploadLabel.className = "bg-field";
-      uploadLabel.append(el("span", "\u5BFC\u5165\u672C\u5730\u56FE\u7247"));
-      const upload = el("input");
-      upload.type = "file";
-      upload.accept = "image/*";
-      upload.multiple = true;
-      upload.addEventListener("change", async () => {
-        const files = Array.from(upload.files ?? []);
-        if (!files.length) return;
-        const region = selected;
-        try {
-          const sources = await Promise.all(files.map((file) => {
-            if (!file.type.startsWith("image/")) throw new Error(`${file.name} \u4E0D\u662F\u56FE\u7247\u6587\u4EF6\u3002`);
-            return readFile(document2, file, true);
-          }));
-          draft = normalizeConfig({ ...draft, [region]: { ...draft[region], images: [...draft[region].images, ...sources] } });
-          render();
-          message(`\u5DF2\u5BFC\u5165 ${sources.length} \u5F20\u56FE\u7247\uFF0C\u4FDD\u5B58\u540E\u751F\u6548\u3002`);
-        } catch (cause) {
-          message(cause instanceof Error ? cause.message : String(cause), true);
-        }
-      });
-      uploadLabel.append(upload);
-      images.append(uploadLabel);
-      config.images.forEach((source, index) => {
-        const imageRow = el("div");
-        imageRow.className = "bg-image";
-        const image = el("img");
-        image.src = source;
-        image.alt = `${LABELS[selected]}\u56FE\u7247 ${index + 1}`;
-        const title = el("span", source.startsWith("data:") ? `\u672C\u5730\u56FE\u7247 ${index + 1}` : source);
-        title.title = source.startsWith("data:") ? "\u5BFC\u5165\u7684\u672C\u5730\u56FE\u7247" : source;
-        imageRow.append(image, title, action("\u79FB\u9664", () => {
-          config.images.splice(index, 1);
-          config.styles.splice(index, 1);
-          render();
-        }));
-        images.append(imageRow);
-      });
-      root.append(images);
-      const actions = el("div");
-      actions.className = "bg-actions";
-      actions.append(action("\u4FDD\u5B58\u5E76\u5E94\u7528", () => {
-        try {
-          const next = normalizeConfig(draft);
-          onSave(next);
-          draft = normalizeConfig(next);
-          render();
-          message("\u80CC\u666F\u914D\u7F6E\u5DF2\u4FDD\u5B58\u5E76\u5E94\u7528\u3002");
-        } catch (cause) {
-          message(cause instanceof Error ? cause.message : String(cause), true);
-        }
-      }, true), action("\u6062\u590D\u9ED8\u8BA4\u914D\u7F6E", () => {
-        draft = createDefaultConfig();
-        render();
-        message("\u5DF2\u6062\u590D\u9ED8\u8BA4\u914D\u7F6E\uFF0C\u4FDD\u5B58\u540E\u751F\u6548\u3002");
-      }));
-      root.append(actions);
-      const advanced = el("details");
-      advanced.append(el("summary", "\u9AD8\u7EA7\u53C2\u6570 JSON / \u5BFC\u5165\u5BFC\u51FA"));
-      const json = el("textarea");
-      json.setAttribute("aria-label", "\u80CC\u666F\u914D\u7F6E JSON");
-      json.spellcheck = false;
-      json.value = JSON.stringify(draft, null, 2);
-      advanced.addEventListener("toggle", () => {
-        if (advanced.open) json.value = JSON.stringify(draft, null, 2);
-      });
-      const advancedActions = el("div");
-      advancedActions.className = "bg-actions";
-      advancedActions.append(action("\u8F7D\u5165 JSON", () => {
-        try {
-          draft = normalizeConfig(JSON.parse(json.value));
-          render();
-          message("JSON \u5DF2\u8F7D\u5165\uFF0C\u4FDD\u5B58\u540E\u751F\u6548\u3002");
-        } catch (cause) {
-          message(cause instanceof Error ? cause.message : String(cause), true);
-        }
-      }), action("\u5BFC\u51FA\u914D\u7F6E", () => {
-        try {
-          const next = normalizeConfig(draft);
-          const link = el("a");
-          link.href = `data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify(next, null, 2))}`;
-          link.download = "dsh-background.json";
-          link.click();
-          message("\u914D\u7F6E\u5DF2\u5BFC\u51FA\u3002");
-        } catch (cause) {
-          message(cause instanceof Error ? cause.message : String(cause), true);
-        }
-      }));
-      const importLabel = el("label");
-      importLabel.className = "bg-field";
-      importLabel.append(el("span", "\u5BFC\u5165\u914D\u7F6E JSON"));
-      const importFile = el("input");
-      importFile.type = "file";
-      importFile.accept = ".json,application/json";
-      importFile.addEventListener("change", async () => {
-        const file = importFile.files?.[0];
-        if (!file) return;
-        try {
-          draft = normalizeConfig(JSON.parse(await readFile(document2, file, false)));
-          render();
-          message("\u914D\u7F6E\u5DF2\u5BFC\u5165\uFF0C\u4FDD\u5B58\u540E\u751F\u6548\u3002");
-        } catch (cause) {
-          message(cause instanceof Error ? cause.message : String(cause), true);
-        }
-      });
-      importLabel.append(importFile);
-      const advancedHint = el("p", "\u4F7F\u7528 fullscreen\u3001chat\u3001sidebar \u53C2\u6570\u914D\u7F6E\u5404\u533A\u57DF\u3002styles[i] \u53EF\u8986\u76D6\u5355\u5F20\u56FE\u7247\u7684 opacity\u3001size\u3001position \u548C blur\uFF1Bsidebar.right \u5355\u72EC\u63A7\u5236\u53F3\u4FA7\u7684 size \u548C position\u3002");
-      advancedHint.className = "bg-muted";
-      advanced.append(advancedHint, json, advancedActions, importLabel);
-      root.append(advanced);
-      status = el("p");
-      status.setAttribute("role", "status");
-      status.setAttribute("aria-live", "polite");
-      root.append(status);
     }
-    render();
-    return root;
+    function discard(candidates) {
+      if (!candidates.size) return;
+      const keep = sources(saved);
+      for (const source of candidates) {
+        if (source.startsWith("idb://") && !keep.has(source)) {
+          void media.remove(source).catch(() => {
+          });
+        }
+      }
+    }
+    const unsubscribe = store.subscribe((config) => {
+      saved = config;
+      preview = void 0;
+      render();
+    });
+    void store.migrate(media, () => !!preview);
+    const actions = {
+      load: store.load,
+      subscribe: store.subscribe,
+      isHidden: () => !(visibilityOverride ?? preview?.config.enabled ?? saved.enabled),
+      isPaused: () => paused,
+      toggle() {
+        const enabled2 = preview?.config.enabled ?? saved.enabled;
+        visibilityOverride = visibilityOverride === void 0 ? !enabled2 : void 0;
+        render();
+      },
+      next() {
+        if (frame !== void 0) render();
+        renderer.next(focused);
+      },
+      togglePause() {
+        paused = !paused;
+        renderer.setPaused(paused);
+      }
+    };
+    function createSession() {
+      let pending = /* @__PURE__ */ new Set();
+      function track(batch, source) {
+        if (!source.startsWith("idb://")) return;
+        if (batch !== pending || disposed) return discard(/* @__PURE__ */ new Set([source]));
+        batch.add(source);
+        staged.add(batch);
+      }
+      function finish() {
+        staged.delete(pending);
+        discard(pending);
+        pending = /* @__PURE__ */ new Set();
+      }
+      const session = {
+        load: store.load,
+        subscribe: store.subscribe,
+        acquire: media.acquire,
+        inline: media.inline,
+        async importImage(blob, compress) {
+          const batch = pending;
+          const source = await media.importImage(blob, compress);
+          track(batch, source);
+          return source;
+        },
+        migrate(config) {
+          const batch = pending;
+          return media.migrate(normalizeConfig(config), (source) => track(batch, source));
+        },
+        failed: (source) => failures.has(source),
+        subscribeFailures(listener) {
+          failureListeners.add(listener);
+          return () => {
+            failureListeners.delete(listener);
+          };
+        },
+        focus(region) {
+          focused = region;
+        },
+        preview(config) {
+          if (disposed) return;
+          preview = { owner: session, config: normalizeConfig(config) };
+          frame ??= window2.requestAnimationFrame(render);
+        },
+        select(region, index) {
+          if (frame !== void 0) render();
+          renderer.select(region, index);
+        },
+        cancel() {
+          if (disposed) return;
+          if (preview?.owner === session) {
+            preview = void 0;
+            render();
+          }
+          finish();
+        },
+        save(config) {
+          const previous = saved;
+          store.save(config);
+          discard(sources(previous));
+          finish();
+        }
+      };
+      return session;
+    }
+    return {
+      actions,
+      createSession,
+      dispose() {
+        if (disposed) return;
+        disposed = true;
+        if (frame !== void 0) window2.cancelAnimationFrame(frame);
+        unsubscribe();
+        store.dispose();
+        renderer.dispose();
+        for (const batch of staged) discard(batch);
+        staged.clear();
+        failureListeners.clear();
+        media.dispose();
+      }
+    };
   }
 
   // src/settings-icon.ts
-  var SETTINGS_LABEL = "\u80CC\u666F / Background";
   var ICON_ATTRIBUTE = "data-dsh-background-settings-icon";
   var NAV_SELECTOR = '[data-shortcut-modal="settings"] nav';
-  function mountSettingsIcon(document2, source) {
+  function mountSettingsIcon(document2, source, label = "\u80CC\u666F / Background") {
     const Observer = document2.defaultView?.MutationObserver;
     if (!Observer) return () => {
     };
@@ -1623,18 +2002,20 @@ ${issues.join("\n")}`);
     style.setAttribute("data-dsh-background-settings-icon-style", "");
     style.textContent = `${NAV_SELECTOR} button > img[${ICON_ATTRIBUTE}] + svg { display: none !important; }`;
     document2.head.append(style);
-    const icons = /* @__PURE__ */ new Set();
-    function sync() {
-      for (const image of icons) {
-        if (!image.isConnected) icons.delete(image);
-      }
-      for (const button of document2.querySelectorAll(`${NAV_SELECTOR} button`)) {
-        if (button.textContent?.trim() !== SETTINGS_LABEL) continue;
-        if (button.querySelector('[data-slot="settings.section.icon"]')) continue;
-        if (button.querySelector(`:scope > img[${ICON_ATTRIBUTE}]`)) continue;
-        const original = button.querySelector(":scope > svg");
-        if (!original) continue;
-        const image = document2.createElement("img");
+    const navs = /* @__PURE__ */ new Map();
+    const track = (nav) => {
+      if (navs.has(nav) || !nav.isConnected) return;
+      let image;
+      const sync = () => {
+        const text = typeof label === "function" ? label() : label;
+        const matches = [...nav.querySelectorAll("button")].filter((button2) => button2.closest("nav") === nav && button2.textContent?.trim() === text);
+        const button = matches.length === 1 ? matches[0] : void 0;
+        const original = button?.querySelector('[data-slot="settings.section.icon"]') ? null : button?.querySelector(":scope > svg");
+        if (original && image?.nextElementSibling === original) return;
+        image?.remove();
+        image = void 0;
+        if (!original || original.previousElementSibling?.hasAttribute(ICON_ATTRIBUTE)) return;
+        image = document2.createElement("img");
         image.setAttribute(ICON_ATTRIBUTE, "");
         image.src = source;
         image.alt = "";
@@ -1644,72 +2025,961 @@ ${issues.join("\n")}`);
         image.height = Number(original.getAttribute("height")) || 16;
         image.style.cssText = "display:block;flex:none;object-fit:contain";
         original.before(image);
-        icons.add(image);
+      };
+      sync();
+      const observer = new Observer(sync);
+      observer.observe(nav, { childList: true, subtree: true, characterData: true });
+      navs.set(nav, () => {
+        observer.disconnect();
+        image?.remove();
+      });
+    };
+    document2.querySelectorAll(NAV_SELECTOR).forEach(track);
+    const discovery = new Observer((records) => {
+      for (const [nav, stop] of navs) {
+        if (nav.isConnected && nav.matches(NAV_SELECTOR)) continue;
+        stop();
+        navs.delete(nav);
       }
-    }
-    sync();
-    const observer = new Observer(sync);
-    observer.observe(document2.body, { childList: true, subtree: true, characterData: true });
+      for (const { addedNodes } of records) {
+        for (const node of addedNodes) {
+          if (node.nodeType !== 1) continue;
+          const added = node;
+          if (added.matches(NAV_SELECTOR)) track(added);
+          else added.querySelectorAll(NAV_SELECTOR).forEach(track);
+        }
+      }
+    });
+    discovery.observe(document2.body, { childList: true, subtree: true });
     return () => {
-      observer.disconnect();
-      for (const image of icons) image.remove();
-      icons.clear();
+      discovery.disconnect();
+      for (const stop of navs.values()) stop();
+      navs.clear();
       style.remove();
     };
   }
 
-  // src/storage.ts
-  var STORAGE_KEY = "dsh-background.config.v1";
-  function createConfigStore(window2) {
-    let current = createDefaultConfig();
-    let error;
+  // src/host.ts
+  var ID = "dsh-background";
+  var labels = {
+    zh: {
+      section: "\u80CC\u666F",
+      sidebar: "\u80CC\u666F\u8BBE\u7F6E",
+      toggle: "\u663E\u793A\u6216\u9690\u85CF\u80CC\u666F",
+      next: "\u4E0B\u4E00\u5F20\u80CC\u666F",
+      description: "\u6253\u5F00\u8BBE\u7F6E\u3001\u5207\u6362\u80CC\u666F\u6216\u63A7\u5236\u8F6E\u64AD",
+      open: "\u6253\u5F00\u80CC\u666F\u8BBE\u7F6E",
+      hide: "\u9690\u85CF\u80CC\u666F",
+      show: "\u663E\u793A\u80CC\u666F",
+      pause: "\u6682\u505C\u8F6E\u64AD",
+      resume: "\u6062\u590D\u8F6E\u64AD"
+    },
+    en: {
+      section: "Background",
+      sidebar: "Background settings",
+      toggle: "Toggle background visibility",
+      next: "Next background",
+      description: "Open settings, switch backgrounds or control the slideshow",
+      open: "Open background settings",
+      hide: "Hide background",
+      show: "Show background",
+      pause: "Pause slideshow",
+      resume: "Resume slideshow"
+    }
+  };
+  function optional(ctx, name, attach) {
+    let detach;
+    const owner = ctx.inject?.([name], (scope) => {
+      const service = scope.get?.(name) ?? scope[name];
+      if (!service) return;
+      const off = attach(service, scope);
+      const release = () => {
+        if (detach !== release) return;
+        detach = void 0;
+        off();
+      };
+      detach = release;
+      return release;
+    });
+    return () => {
+      if (typeof owner === "function") owner();
+      else owner?.dispose();
+      detach?.();
+    };
+  }
+  function createLanguage(messages2) {
+    const dictionaries = {
+      zh: { ...messages2.zh, ...labels.zh },
+      en: { ...messages2.en, ...labels.en }
+    };
     const listeners = /* @__PURE__ */ new Set();
-    try {
-      const saved = window2.localStorage.getItem(STORAGE_KEY);
-      if (saved !== null) current = normalizeConfig(JSON.parse(saved));
-    } catch (cause) {
-      error = `\u65E0\u6CD5\u8BFB\u53D6\u5DF2\u4FDD\u5B58\u7684\u80CC\u666F\u914D\u7F6E\uFF1A${cause instanceof Error ? cause.message : String(cause)}\u3002\u5F53\u524D\u4F7F\u7528\u9ED8\u8BA4\u914D\u7F6E\uFF0C\u53EF\u5728\u6B64\u91CD\u65B0\u4FDD\u5B58\u3002`;
-    }
-    function notify() {
-      for (const listener of listeners) listener(normalizeConfig(current));
-    }
-    function onStorage(event) {
-      if (event.key !== STORAGE_KEY && event.key !== null) return;
-      if (event.storageArea && event.storageArea !== window2.localStorage) return;
-      try {
-        current = event.newValue === null ? createDefaultConfig() : normalizeConfig(JSON.parse(event.newValue));
-        error = void 0;
-        notify();
-      } catch {
-      }
-    }
-    window2.addEventListener("storage", onStorage);
-    return {
-      load() {
-        return { config: normalizeConfig(current), ...error ? { error } : {} };
-      },
-      save(input) {
-        const next = normalizeConfig(input);
-        try {
-          window2.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-        } catch (cause) {
-          throw new Error(`\u80CC\u666F\u914D\u7F6E\u4FDD\u5B58\u5931\u8D25\uFF0C\u8BF7\u51CF\u5C11\u5BFC\u5165\u56FE\u7247\u7684\u5927\u5C0F\u6216\u6570\u91CF\uFF1A${cause instanceof Error ? cause.message : String(cause)}`);
-        }
-        current = next;
-        error = void 0;
-        notify();
-      },
+    const notify = () => {
+      for (const listener of listeners) listener();
+    };
+    let current;
+    let translate;
+    const language = {
+      getSnapshot: () => current?.getSnapshot().active ?? "zh",
       subscribe(listener) {
         listeners.add(listener);
         return () => {
           listeners.delete(listener);
         };
       },
-      dispose() {
-        window2.removeEventListener("storage", onStorage);
-        listeners.clear();
+      t(key, params) {
+        if (translate) return translate(key, params);
+        const text = dictionaries.zh[key] ?? key;
+        return text.replace(/\{(\w+)\}/g, (match, name) => String(params?.[name] ?? match));
       }
     };
+    function attach(locale) {
+      let unregister;
+      let unsubscribe;
+      const reset = () => {
+        translate = void 0;
+        current = void 0;
+        unsubscribe?.();
+        unregister?.();
+        notify();
+      };
+      try {
+        translate = locale.bind(ID);
+        current = locale;
+        unregister = locale.register(ID, dictionaries);
+        unsubscribe = locale.subscribe(notify);
+        notify();
+        return reset;
+      } catch (error) {
+        reset();
+        throw error;
+      }
+    }
+    return { language, attach };
+  }
+  function installShortcuts(shortcuts, actions, t) {
+    const register = (name) => shortcuts.register({
+      id: `${ID}.${name}`,
+      label: () => t(name),
+      aliases: ["background", "wallpaper", "\u80CC\u666F", name],
+      defaults: {},
+      regions: ["page", "editable"],
+      modals: [],
+      resolve: ({ modal }) => modal != null ? { status: "blocked", reason: "modal" } : { status: "handled", run: () => actions[name]() }
+    });
+    const toggle = register("toggle");
+    try {
+      const next = register("next");
+      return () => {
+        next();
+        toggle();
+      };
+    } catch (error) {
+      toggle();
+      throw error;
+    }
+  }
+  function installCommand(commands, scope, actions, t) {
+    const layout = () => scope.get ? scope.get("layout") : scope.layout;
+    let active = true;
+    const unregister = commands.register({
+      name: "bg",
+      label: () => t("section"),
+      description: () => t("description"),
+      available: () => active,
+      ui: {
+        kind: "popupSelect",
+        options: async () => [
+          ...layout() ? [{ id: "settings", label: t("open") }] : [],
+          { id: "toggle", label: t(actions.isHidden() ? "show" : "hide") },
+          { id: "next", label: t("next") },
+          { id: "pause", label: t(actions.isPaused() ? "resume" : "pause") }
+        ],
+        onSelect({ id }) {
+          if (!active) return;
+          switch (id) {
+            case "settings":
+              layout()?.selectPanel(ID);
+              break;
+            case "toggle":
+              actions.toggle();
+              break;
+            case "next":
+              actions.next();
+              break;
+            case "pause":
+              actions.togglePause();
+              break;
+          }
+        }
+      }
+    });
+    return () => {
+      active = false;
+      commands.dismiss?.("bg");
+      unregister();
+    };
+  }
+  function installHost(ctx, React, icon, actions, messages2, createPanel) {
+    const { language, attach } = createLanguage(messages2);
+    const { t } = language;
+    const label = (key, fallback = t(key)) => ctx.inject ? () => t(key) : fallback;
+    const Panel = createPanel(language);
+    function BackgroundIcon({ size }) {
+      return React.createElement("img", {
+        src: icon,
+        alt: "",
+        "aria-hidden": true,
+        draggable: false,
+        width: size,
+        height: size,
+        style: { display: "block", objectFit: "contain" }
+      });
+    }
+    function BackgroundSettings() {
+      return React.createElement("div", {
+        style: { height: "100%", minHeight: 0, overflow: "auto" },
+        "data-dsh-background-settings": ""
+      }, React.createElement(Panel));
+    }
+    function BackgroundPage() {
+      return React.createElement("div", {
+        style: {
+          display: "flex",
+          flexDirection: "column",
+          alignItems: "center",
+          height: "100%",
+          minHeight: 0,
+          minWidth: 0,
+          overflow: "auto",
+          boxSizing: "border-box",
+          padding: "24px",
+          paddingTop: document.documentElement.dataset.platform === "darwin" ? "calc(24px + var(--dsh-frame-top-clearance, 0px))" : "24px"
+        },
+        "data-dsh-background-settings": ""
+      }, React.createElement(Panel));
+    }
+    const disposers = [];
+    const dispose = () => {
+      while (disposers.length) disposers.pop()();
+    };
+    try {
+      disposers.push(optional(ctx, "locale", attach));
+      disposers.push(ctx.slots.inject("main", () => ctx.slots.register({ name: "main", key: ID }, BackgroundPage)));
+      disposers.push(ctx.slots.inject("sidebar.panellist", () => {
+        let unregister;
+        const sync = ({ showSidebarEntry }) => {
+          if (showSidebarEntry) {
+            unregister ??= ctx.slots.register({
+              name: "sidebar.panellist",
+              id: ID,
+              order: 20,
+              label: label("sidebar")
+            }, BackgroundIcon);
+          } else {
+            unregister?.();
+            unregister = void 0;
+          }
+        };
+        sync(actions.load().config);
+        const unsubscribe = actions.subscribe(sync);
+        return () => {
+          unsubscribe();
+          unregister?.();
+        };
+      }));
+      disposers.push(ctx.slots.inject("settings.section", () => {
+        const sectionLabel = label("section", "\u80CC\u666F / Background");
+        const unregister = ctx.slots.register({
+          name: "settings.section",
+          id: ID,
+          order: 35,
+          label: sectionLabel
+        }, BackgroundSettings);
+        const unmountIcon = mountSettingsIcon(document, icon, sectionLabel);
+        return () => {
+          unmountIcon();
+          unregister();
+        };
+      }));
+      disposers.push(ctx.slots.inject("settings.section.icon", () => ctx.slots.register({
+        name: "settings.section.icon",
+        id: ID
+      }, BackgroundIcon)));
+      disposers.push(ctx.slots.inject("plugins.bundle.config", () => ctx.slots.register({
+        name: "plugins.bundle.config",
+        key: "dsh-background-ari"
+      }, BackgroundSettings)));
+      disposers.push(optional(ctx, "shortcuts", (shortcuts) => installShortcuts(shortcuts, actions, t)));
+      disposers.push(optional(ctx, "commandUi", (commands, scope) => installCommand(commands, scope, actions, t)));
+      return dispose;
+    } catch (error) {
+      dispose();
+      throw error;
+    }
+  }
+
+  // src/settings/controls.tsx
+  var presets = [
+    ["auto 100%", "fitHeight"],
+    ["100% auto", "fitWidth"],
+    ["cover", "cover"],
+    ["contain", "contain"],
+    ["100% 100%", "stretch"]
+  ];
+  var labels2 = {
+    region: ["size", "customSize", "position"],
+    left: ["leftSize", "leftCustomSize", "leftPosition"],
+    right: ["rightSize", "rightCustomSize", "rightPosition"],
+    image: ["imageSize", "imageCustomSize", "imagePosition"]
+  };
+  var ranges = {
+    opacity: { max: 1, step: 0.01 },
+    interval: { max: 300, step: 1 },
+    blur: { max: 40, step: 0.5 },
+    transition: { max: 5, step: 0.05 }
+  };
+  function createControls(React, primitives, t) {
+    const { Switch, ImageLightbox } = primitives;
+    const Input = primitives.Input ?? "input";
+    const Button = primitives.Button ?? function NativeButton({ variant, size, ...props }) {
+      return /* @__PURE__ */ React.createElement("button", { type: "button", "data-bg-button": variant ?? "ghost", "data-size": size, ...props });
+    };
+    function Toggle(props) {
+      if (Switch) return /* @__PURE__ */ React.createElement("div", { className: "bg-check" }, /* @__PURE__ */ React.createElement(Switch, { ...props }), /* @__PURE__ */ React.createElement("span", null, props.label));
+      return /* @__PURE__ */ React.createElement("label", { className: "bg-check" }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: props.checked, onChange: (e) => props.onChange(e.target.checked) }), props.label);
+    }
+    function Slider({ field, prefix = "", value, onChange }) {
+      const { max, step } = ranges[field];
+      const limit = field === "opacity" ? 1 : field === "interval" ? MAX_INTERVAL_SECONDS : void 0;
+      const label = prefix && field === "opacity" ? "imageOpacity" : prefix && field === "blur" ? "imageBlur" : field;
+      const id = React.useId();
+      const valid = Number.isFinite(value);
+      return /* @__PURE__ */ React.createElement("div", { className: "bg-field" }, /* @__PURE__ */ React.createElement("label", { htmlFor: id }, t(label)), /* @__PURE__ */ React.createElement("div", { className: "bg-numeric" }, /* @__PURE__ */ React.createElement(
+        "input",
+        {
+          type: "range",
+          "aria-label": t(`${label}Slider`),
+          min: 0,
+          max,
+          step,
+          value: valid ? Math.min(max, value) : 0,
+          onChange: (e) => onChange(e.target.valueAsNumber)
+        }
+      ), /* @__PURE__ */ React.createElement(
+        Input,
+        {
+          id,
+          name: prefix + field,
+          type: "number",
+          min: 0,
+          max: limit,
+          step: "any",
+          value: valid ? value : "",
+          onChange: (e) => onChange(e.target.valueAsNumber)
+        }
+      )));
+    }
+    function Layout({ kind, value, prefix = "", onChange }) {
+      const [custom, setCustom] = React.useState(false);
+      const isCustom = custom || !presets.some(([size2]) => size2 === value.size);
+      const [size, customSize, position] = labels2[kind];
+      return /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("label", { className: "bg-field" }, t(size), /* @__PURE__ */ React.createElement(
+        "select",
+        {
+          name: `${prefix}sizePreset`,
+          value: isCustom ? "custom" : value.size,
+          onChange: (e) => {
+            const selected = e.target.value;
+            setCustom(selected === "custom");
+            if (selected !== "custom") onChange({ size: selected });
+          }
+        },
+        presets.map(([key, text]) => /* @__PURE__ */ React.createElement("option", { key, value: key }, t(text))),
+        /* @__PURE__ */ React.createElement("option", { value: "custom" }, t("custom"))
+      )), /* @__PURE__ */ React.createElement("label", { className: "bg-field", hidden: !isCustom }, t(customSize), /* @__PURE__ */ React.createElement(
+        Input,
+        {
+          type: "text",
+          name: `${prefix}size`,
+          placeholder: "120% auto / 480px auto",
+          value: value.size,
+          onChange: (e) => onChange({ size: e.target.value })
+        }
+      )), /* @__PURE__ */ React.createElement("label", { className: "bg-field" }, t(position), /* @__PURE__ */ React.createElement(
+        Input,
+        {
+          type: "text",
+          name: `${prefix}position`,
+          placeholder: "center / right bottom",
+          value: value.position,
+          onChange: (e) => onChange({ position: e.target.value })
+        }
+      )));
+    }
+    return { Button, Input, Toggle, Layout, Slider, ImageLightbox };
+  }
+
+  // src/settings/gallery.tsx
+  function reorder({ images, styles }, from, to) {
+    const rows = images.map((source, i) => ({ source, style: styles[i] }));
+    const [row] = rows.splice(from, 1);
+    if (to !== void 0) rows.splice(to, 0, row);
+    const reordered = [];
+    rows.forEach(({ style }, i) => {
+      if (style) {
+        while (reordered.length < i) reordered.push({});
+        reordered.push(style);
+      }
+    });
+    return { images: rows.map((item) => item.source), styles: reordered };
+  }
+  function createGallery(React, controls, t) {
+    const { Button, Input, Slider, Layout, Toggle } = controls;
+    function NativeLightbox({ src, alt, labels: labels3, onClose, opener }) {
+      const dialog = React.useRef(null);
+      React.useEffect(() => {
+        const node = dialog.current;
+        const view = node.ownerDocument.defaultView;
+        function handleKey(event) {
+          if (event.key !== "Escape") return;
+          event.preventDefault();
+          event.stopPropagation();
+          onClose();
+        }
+        view.addEventListener("keydown", handleKey, true);
+        if (node.showModal) node.showModal();
+        else node.open = true;
+        node.querySelector("button")?.focus();
+        return () => {
+          view.removeEventListener("keydown", handleKey, true);
+          node.close?.();
+          if (opener.isConnected) opener.focus({ preventScroll: true });
+        };
+      }, [onClose, opener]);
+      return /* @__PURE__ */ React.createElement(
+        "dialog",
+        {
+          ref: dialog,
+          className: "bg-lightbox",
+          "aria-label": labels3.dialog,
+          onCancel: (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            onClose();
+          },
+          onClick: (e) => {
+            if (e.target === e.currentTarget) onClose();
+          }
+        },
+        /* @__PURE__ */ React.createElement("img", { src, alt }),
+        /* @__PURE__ */ React.createElement(Button, { onClick: onClose }, labels3.close)
+      );
+    }
+    function useImage(session, source, thumbnail) {
+      const [url, setUrl] = React.useState();
+      React.useEffect(() => {
+        let current = true;
+        let lease;
+        session.acquire(source, thumbnail).then((image) => {
+          if (!current) return image.release();
+          lease = image;
+          setUrl(image.url);
+        }, () => {
+          if (current) setUrl(null);
+        });
+        return () => {
+          current = false;
+          lease?.release();
+        };
+      }, [session, source, thumbnail]);
+      return url;
+    }
+    function Original({ session, source, opener, index, onClose }) {
+      const src = useImage(session, source, false);
+      if (src === null) return /* @__PURE__ */ React.createElement("p", { className: "bg-error", role: "alert" }, t(/^https?:/i.test(source) ? "remoteFailed" : "failed"));
+      if (!src) return null;
+      const props = { src, alt: t("image", { index: index + 1 }), labels: { dialog: t("preview"), close: t("close") }, onClose };
+      return controls.ImageLightbox ? /* @__PURE__ */ React.createElement(controls.ImageLightbox, { ...props }) : /* @__PURE__ */ React.createElement(NativeLightbox, { ...props, opener });
+    }
+    function ImageRow({ session, config, index, update, select, preview, children }) {
+      const source = config.images[index];
+      const style = config.styles[index] ?? {};
+      const remote = /^https?:/i.test(source);
+      const title = remote ? source : t("localImage", { index: index + 1 });
+      const alt = t("image", { index: index + 1 });
+      const [layoutKey, resetLayout] = React.useReducer((n) => n + 1, 0);
+      const [editing, setEditing] = React.useState(false);
+      const [broken, setBroken] = React.useState(false);
+      const thumbnail = useImage(session, source, true);
+      const failed = React.useSyncExternalStore(
+        React.useCallback((listener) => session.subscribeFailures(listener), [session]),
+        () => session.failed(source)
+      );
+      const prefix = `styles[${index}].`;
+      const overridden = Object.keys(style).length > 0;
+      function setStyle(value) {
+        const styles = [...config.styles];
+        while (styles.length < index) styles.push({});
+        styles[index] = value;
+        update({ styles });
+      }
+      return /* @__PURE__ */ React.createElement("div", { className: "bg-image", role: "group", "aria-label": alt }, /* @__PURE__ */ React.createElement("div", { className: "bg-row" }, /* @__PURE__ */ React.createElement("button", { className: "bg-thumb", type: "button", onClick: (e) => preview(e.currentTarget), "aria-label": t("preview") }, thumbnail ? /* @__PURE__ */ React.createElement(
+        "img",
+        {
+          src: thumbnail,
+          alt,
+          loading: "lazy",
+          referrerPolicy: "no-referrer",
+          onError: () => setBroken(true),
+          onLoad: () => setBroken(false)
+        }
+      ) : alt), /* @__PURE__ */ React.createElement("span", { className: "bg-source", title }, title), /* @__PURE__ */ React.createElement("div", { className: "bg-row" }, /* @__PURE__ */ React.createElement(Button, { size: "sm", variant: "outline", onClick: select }, t("select")), /* @__PURE__ */ React.createElement(Button, { size: "sm", disabled: index === 0, onClick: () => update(reorder(config, index, index - 1)) }, t("up")), /* @__PURE__ */ React.createElement(Button, { size: "sm", disabled: index === config.images.length - 1, onClick: () => update(reorder(config, index, index + 1)) }, t("down")), /* @__PURE__ */ React.createElement(Button, { size: "sm", onClick: () => update(reorder(config, index)) }, t("remove")))), (failed || broken || thumbnail === null) && /* @__PURE__ */ React.createElement("p", { className: "bg-error" }, t(remote ? "remoteFailed" : "failed")), children, /* @__PURE__ */ React.createElement("details", { onToggle: (event) => setEditing(event.currentTarget.open) }, /* @__PURE__ */ React.createElement("summary", null, t("style"), overridden && /* @__PURE__ */ React.createElement("span", { className: "bg-muted" }, " \xB7 ", t("override"))), editing && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { className: "bg-grid" }, ["opacity", "blur"].map((field) => /* @__PURE__ */ React.createElement(
+        Slider,
+        {
+          key: field,
+          prefix,
+          field,
+          value: style[field] ?? config[field],
+          onChange: (value) => setStyle({ ...style, [field]: value })
+        }
+      )), /* @__PURE__ */ React.createElement(
+        Layout,
+        {
+          key: layoutKey,
+          kind: "image",
+          prefix,
+          value: { size: style.size ?? config.size, position: style.position ?? config.position },
+          onChange: (patch) => setStyle({ ...style, ...patch })
+        }
+      )), /* @__PURE__ */ React.createElement(Button, { size: "sm", disabled: !overridden, onClick: () => {
+        resetLayout();
+        setStyle({});
+      } }, t("resetStyle")))));
+    }
+    return function Gallery({ editor, region, compress, setCompress }) {
+      const { draft, session, change, run, report } = editor;
+      const config = draft[region];
+      const [url, setUrl] = React.useState("");
+      const [preview, setPreview] = React.useState();
+      const close = React.useCallback(() => setPreview(void 0), []);
+      const counts = /* @__PURE__ */ new Map();
+      function update(patch) {
+        if (patch.images) close();
+        change({ ...draft, [region]: { ...config, ...patch } });
+      }
+      function append(sources2) {
+        return normalizeConfig({ ...draft, [region]: { ...config, images: [...config.images, ...sources2] } });
+      }
+      function add() {
+        if (!/^https?:\/\//i.test(url.trim())) return report(t("addressHint"));
+        try {
+          change(append([url]), { key: "added" });
+          setUrl("");
+        } catch (error) {
+          report(error);
+        }
+      }
+      function importFiles(files) {
+        if (!files.length) return;
+        const invalid = files.find((file) => !file.type.startsWith("image/"));
+        if (invalid) return report(t("notImage", { file: invalid.name }));
+        void run(async (signal) => {
+          const sources2 = [];
+          for (const file of files) {
+            signal.throwIfAborted();
+            sources2.push(await session.importImage(file, compress));
+          }
+          return append(sources2);
+        }, (next) => change(next, { key: "imported", params: { count: files.length } }));
+      }
+      return /* @__PURE__ */ React.createElement("section", { className: "bg-block" }, /* @__PURE__ */ React.createElement("h3", null, t("images", { count: config.images.length })), /* @__PURE__ */ React.createElement("div", { className: "bg-row bg-url" }, /* @__PURE__ */ React.createElement(
+        Input,
+        {
+          type: "url",
+          "aria-label": t("address"),
+          placeholder: "https://example.com/background.jpg",
+          value: url,
+          onChange: (e) => setUrl(e.target.value),
+          onKeyDown: (e) => {
+            if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              add();
+            }
+          }
+        }
+      ), /* @__PURE__ */ React.createElement(Button, { variant: "outline", onClick: add }, t("add"))), /* @__PURE__ */ React.createElement("div", { className: "bg-row" }, /* @__PURE__ */ React.createElement("label", { className: "bg-field" }, t("import"), /* @__PURE__ */ React.createElement("input", { type: "file", accept: "image/*", multiple: true, onChange: (e) => {
+        const files = Array.from(e.target.files ?? []);
+        e.target.value = "";
+        importFiles(files);
+      } })), /* @__PURE__ */ React.createElement(Toggle, { label: t("compress"), checked: compress, onChange: setCompress })), config.images.map((source, index) => {
+        const count = counts.get(source) ?? 0;
+        counts.set(source, count + 1);
+        return /* @__PURE__ */ React.createElement(
+          ImageRow,
+          {
+            key: `${count}:${source}`,
+            session,
+            config,
+            index,
+            update,
+            select: () => session.select(region, index),
+            preview: (opener) => setPreview((previous) => ({ index, opener, attempt: (previous?.attempt ?? 0) + 1 }))
+          },
+          preview?.index === index && /* @__PURE__ */ React.createElement(
+            Original,
+            {
+              key: preview.attempt,
+              session,
+              source,
+              opener: preview.opener,
+              index,
+              onClose: close
+            }
+          )
+        );
+      }));
+    };
+  }
+
+  // src/settings/css.ts
+  var css = `
+.dsh-bg-settings {
+  --bg-border: var(--dsw-alias-border-l3, color-mix(in srgb, currentColor 20%, transparent));
+  --bg-accent: var(--dsw-alias-state-business-primary, Highlight);
+  --bg-fill: var(--dsw-alias-bg-layer-1, Canvas);
+  --bg-radius: var(--dsw-radius-sm, 8px);
+  color: var(--dsw-alias-label-primary, inherit);
+  font: inherit; font-size: 14px; line-height: 1.5; width: 100%; max-width: 860px; padding: 8px;
+  box-sizing: border-box; accent-color: var(--bg-accent);
+}
+.dsh-bg-settings * { box-sizing: border-box }
+.dsh-bg-settings [hidden] { display: none !important }
+.dsh-bg-settings h2 { font-size: 20px; margin: 0 0 6px }
+.dsh-bg-settings h3 { font-size: 15px; margin: 0 }
+.dsh-bg-settings p { margin: 0; overflow-wrap: anywhere }
+.dsh-bg-settings .bg-muted { font-size: 13px; color: var(--dsw-alias-label-secondary, color-mix(in srgb, currentColor 78%, transparent)) }
+.dsh-bg-settings .bg-error { font-size: 13px; color: var(--dsw-alias-state-error-primary, CanvasText); white-space: pre-wrap }
+.dsh-bg-settings fieldset { min-width: 0; padding: 0; margin: 12px 0 0; border: 0 }
+.dsh-bg-settings .bg-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px }
+.dsh-bg-settings .bg-check { display: inline-flex; align-items: center; gap: 8px; margin-right: 12px }
+.dsh-bg-settings .bg-tabs { margin: 18px 0 0; gap: 4px }
+.dsh-bg-settings .bg-block { padding: 16px 0; display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr) }
+.dsh-bg-settings .bg-block + .bg-block, .dsh-bg-settings .bg-image { border-top: 1px solid var(--bg-border) }
+.dsh-bg-settings .bg-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 12px 24px }
+.dsh-bg-settings .bg-field { display: flex; flex-direction: column; gap: 5px; min-width: 0 }
+.dsh-bg-settings .bg-numeric { display: grid; grid-template-columns: 1fr minmax(76px, 30%); gap: 12px; font-variant-numeric: tabular-nums }
+.dsh-bg-settings .bg-numeric > *, .dsh-bg-settings .bg-field > *, .dsh-bg-settings input { min-width: 0; max-width: 100% }
+.dsh-bg-settings input[type=range] { cursor: pointer; margin: 0; width: 100% }
+.dsh-bg-settings input[type=file] { color: inherit; font: inherit }
+.dsh-bg-settings input[type=number] { text-align: right }
+.dsh-bg-settings .bg-url > :first-child { flex: 1 1 210px; min-width: 0 }
+.dsh-bg-settings :is(.bg-field, .bg-numeric, .bg-url) > input:is([type=text], [type=number], [type=url]),
+.dsh-bg-settings select, .dsh-bg-settings textarea {
+  color: inherit; border: 1px solid var(--dsw-alias-border-l4, var(--bg-border)); font: inherit;
+  background: var(--bg-fill); border-radius: var(--bg-radius); min-height: 32px; padding: 4px 8px;
+}
+.dsh-bg-settings option { background: var(--bg-fill); color: inherit }
+.dsh-bg-settings [data-bg-button] {
+  cursor: pointer; border: 1px solid transparent; color: inherit; background: transparent; font: inherit;
+  border-radius: var(--dsw-radius-md, 10px); padding: 6px 12px; min-height: 36px;
+}
+.dsh-bg-settings [data-bg-button][data-size=sm] { font-size: 13px; padding: 4px 8px; min-height: 28px; border-radius: var(--bg-radius) }
+.dsh-bg-settings [data-bg-button=outline] { border-color: var(--bg-border) }
+.dsh-bg-settings [data-bg-button]:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, color-mix(in srgb, currentColor 8%, transparent)) }
+.dsh-bg-settings [data-bg-button=primary] { background: var(--dsw-alias-button-primary-fill, CanvasText); color: var(--dsw-alias-label-primary-foreground, Canvas) }
+.dsh-bg-settings [data-bg-button=primary]:hover:not(:disabled) { background: var(--dsw-alias-button-primary-hover, CanvasText) }
+.dsh-bg-settings [data-bg-button]:disabled { opacity: .45; cursor: not-allowed }
+.dsh-bg-settings :is(input, select, textarea, button, summary):focus-visible { outline: 2px solid var(--bg-accent); outline-offset: 2px }
+.dsh-bg-settings .bg-image { display: grid; gap: 6px; padding-top: 12px; min-width: 0 }
+.dsh-bg-settings .bg-source { flex: 1 1 100px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.dsh-bg-settings .bg-thumb { color: inherit; cursor: zoom-in; background: var(--bg-fill); border-radius: var(--bg-radius); width: 84px; height: 56px; border: none; padding: 0 }
+.dsh-bg-settings .bg-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; border-radius: inherit }
+.dsh-bg-settings .bg-lightbox { border: none; background: var(--bg-fill); color: inherit; border-radius: var(--bg-radius) }
+.dsh-bg-settings .bg-lightbox::backdrop { background: var(--dsw-alias-bg-mask-1, color-mix(in srgb, CanvasText 65%, transparent)) }
+.dsh-bg-settings .bg-lightbox img { display: block; max-height: 75vh; max-width: 85vw; object-fit: contain }
+.dsh-bg-settings summary { cursor: pointer; padding-block: 4px }
+.dsh-bg-settings details[open] > :not(summary) { margin-top: 10px }
+.dsh-bg-settings textarea { width: 100%; min-height: 260px; font: 13px/1.5 ui-monospace, monospace; resize: vertical }
+.dsh-bg-settings .bg-footer { position: sticky; bottom: 0; background: var(--dsw-alias-bg-layer-2, Canvas); border-top: 1px solid var(--bg-border); padding: 12px 0 }
+.dsh-bg-settings [role=status]:not(:empty) { margin-bottom: 8px; max-height: 6em; overflow-y: auto }
+`;
+
+  // src/settings/draft.ts
+  function failure(cause, key = "error") {
+    let error = cause instanceof Error ? cause.message : String(cause);
+    if (cause instanceof ConfigValidationError) {
+      key = "invalid";
+      error = cause.issues.join("\n");
+    } else if (cause instanceof SyntaxError) key = "invalidJson";
+    return { key, params: { error }, error: true };
+  }
+  function useDraft(React, createSession, t) {
+    const [session] = React.useState(createSession);
+    const [{ config: draft, error }, setSnapshot] = React.useState(() => session.load());
+    const setDraft = (config) => setSnapshot({ config });
+    const [revision, resetFields] = React.useReducer((n) => n + 1, 0);
+    const [notice, setNotice] = React.useState(() => error ? failure(error, "readError") : void 0);
+    const [busy, setBusy] = React.useState(false);
+    const task = React.useRef();
+    const downloads = React.useRef(/* @__PURE__ */ new Map());
+    React.useEffect(() => {
+      const active = downloads.current;
+      const unsubscribe = session.subscribe((config) => {
+        task.current?.abort();
+        setBusy(false);
+        setSnapshot({ config });
+        resetFields();
+        setNotice(void 0);
+      });
+      return () => {
+        unsubscribe();
+        task.current?.abort();
+        for (const [url, timer] of active) {
+          window.clearTimeout(timer);
+          URL.revokeObjectURL(url);
+        }
+        active.clear();
+        session.cancel();
+      };
+    }, [session]);
+    function change(next, message) {
+      setDraft(next);
+      try {
+        session.preview(normalizeConfig(next));
+        setNotice(message);
+      } catch (error2) {
+        setNotice(failure(error2));
+      }
+    }
+    function save() {
+      try {
+        const config = normalizeConfig(draft);
+        session.save(config);
+        setDraft(config);
+        setNotice({ key: "saved" });
+      } catch (error2) {
+        setNotice(failure(error2, "saveError"));
+      }
+    }
+    function cancel() {
+      task.current?.abort();
+      setBusy(false);
+      session.cancel();
+      const saved = session.load();
+      setDraft(saved.config);
+      resetFields();
+      setNotice(saved.error ? failure(saved.error, "readError") : { key: "cancelled" });
+    }
+    async function run(work, complete) {
+      task.current?.abort();
+      const { signal } = task.current = new AbortController();
+      setBusy(true);
+      setNotice({ key: "busy" });
+      try {
+        const result = await work(signal);
+        if (!signal.aborted) complete(result);
+      } catch (error2) {
+        if (!signal.aborted) setNotice(failure(error2));
+      } finally {
+        if (!signal.aborted) setBusy(false);
+      }
+    }
+    function loadJson(input) {
+      return run(async (signal) => {
+        const json = typeof input === "string" ? input : await input.text();
+        signal.throwIfAborted();
+        return session.migrate(normalizeConfig(JSON.parse(json)));
+      }, (config) => {
+        resetFields();
+        change(config, { key: "jsonLoaded" });
+      });
+    }
+    function download(doc, inline) {
+      return run(async () => {
+        const config = normalizeConfig(draft);
+        return inline ? session.inline(config) : config;
+      }, (config) => {
+        const link = doc.createElement("a");
+        const data = new Blob([JSON.stringify(config, null, 2)], { type: "application/json" });
+        const url = URL.createObjectURL(data);
+        link.href = url;
+        link.download = "dsh-background.json";
+        downloads.current.set(url, window.setTimeout(() => {
+          downloads.current.delete(url);
+          URL.revokeObjectURL(url);
+        }, 1e3));
+        link.click();
+        setNotice({ key: "exported" });
+      });
+    }
+    function reset() {
+      resetFields();
+      change(createDefaultConfig(), { key: "resetDone" });
+    }
+    return {
+      session,
+      draft,
+      revision,
+      busy,
+      change,
+      run,
+      save,
+      cancel,
+      reset,
+      download,
+      loadJson,
+      report: (error2) => setNotice(failure(error2)),
+      message: notice && t(notice.key, notice.params),
+      isError: notice?.error
+    };
+  }
+
+  // src/settings/panel.tsx
+  function createSettingsPanel(React, primitives, language, createSession) {
+    const t = (key, params) => language.t(`ui.${key}`, params);
+    const subscribe = (listener) => language.subscribe(listener);
+    const getLanguage = () => language.getSnapshot();
+    const controls = createControls(React, primitives, t);
+    const { Button, Toggle, Layout, Slider } = controls;
+    const Gallery = createGallery(React, controls, t);
+    function Advanced({ editor }) {
+      const [inline, setInline] = React.useState(false);
+      const [open2, setOpen] = React.useState(false);
+      const [edited, setEdited] = React.useState();
+      const json = edited ?? (open2 ? JSON.stringify(editor.draft, null, 2) : "");
+      return /* @__PURE__ */ React.createElement("details", { className: "bg-block", onToggle: (e) => setOpen(e.currentTarget.open) }, /* @__PURE__ */ React.createElement("summary", null, t("advanced")), /* @__PURE__ */ React.createElement("p", { className: "bg-muted" }, t("jsonHint")), /* @__PURE__ */ React.createElement("textarea", { "aria-label": t("json"), spellCheck: false, value: json, onChange: (e) => setEdited(e.target.value) }), /* @__PURE__ */ React.createElement("div", { className: "bg-row" }, /* @__PURE__ */ React.createElement(Button, { variant: "outline", onClick: () => editor.loadJson(json) }, t("loadJson")), /* @__PURE__ */ React.createElement(Button, { variant: "outline", onClick: (e) => editor.download(e.currentTarget.ownerDocument, inline) }, t("export")), /* @__PURE__ */ React.createElement(Toggle, { label: t("inline"), checked: inline, onChange: setInline })), /* @__PURE__ */ React.createElement("label", { className: "bg-field" }, t("importJson"), /* @__PURE__ */ React.createElement("input", { type: "file", accept: ".json,application/json", onChange: (e) => {
+        const file = e.target.files?.[0];
+        e.target.value = "";
+        if (file) void editor.loadJson(file);
+      } })));
+    }
+    function Region({ editor, region }) {
+      const { draft, change } = editor;
+      const config = draft[region];
+      const [rightKey, resetRight] = React.useReducer((n) => n + 1, 0);
+      function update(patch) {
+        change({ ...draft, [region]: { ...config, ...patch } });
+      }
+      return /* @__PURE__ */ React.createElement("section", { className: "bg-block", "aria-label": t(region) }, /* @__PURE__ */ React.createElement("div", { className: "bg-row" }, /* @__PURE__ */ React.createElement(Toggle, { label: t("regionEnabled"), checked: config.enabled, onChange: (enabled2) => update({ enabled: enabled2 }) }), /* @__PURE__ */ React.createElement(Toggle, { label: t("random"), checked: config.random, onChange: (random) => update({ random }) })), /* @__PURE__ */ React.createElement("div", { className: "bg-grid" }, ["opacity", "interval", "blur", "transition"].map((field) => /* @__PURE__ */ React.createElement(Slider, { key: field, field, value: config[field], onChange: (value) => update({ [field]: value }) })), /* @__PURE__ */ React.createElement(Layout, { kind: region === "sidebar" ? "left" : "region", value: config, onChange: update })), region === "sidebar" && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { className: "bg-row" }, /* @__PURE__ */ React.createElement("h3", null, t("rightLayout")), /* @__PURE__ */ React.createElement(Button, { size: "sm", variant: "outline", onClick: () => {
+        resetRight();
+        change({ ...draft, sidebar: { ...draft.sidebar, right: createDefaultConfig().sidebar.right } }, { key: "resetRightDone" });
+      } }, t("resetRight"))), /* @__PURE__ */ React.createElement("p", { className: "bg-muted" }, t("rightHint")), /* @__PURE__ */ React.createElement("div", { className: "bg-grid" }, /* @__PURE__ */ React.createElement(Layout, { key: rightKey, kind: "right", prefix: "right.", value: draft.sidebar.right, onChange: (patch) => change({ ...draft, sidebar: { ...draft.sidebar, right: { ...draft.sidebar.right, ...patch } } }) }))));
+    }
+    return function SettingsPanel() {
+      React.useSyncExternalStore(subscribe, getLanguage, getLanguage);
+      const editor = useDraft(React, createSession, t);
+      const { draft, session, change, busy, revision } = editor;
+      const [region, setRegion] = React.useState("chat");
+      const [compress, setCompress] = React.useState(false);
+      React.useEffect(() => session.focus(region), [session, region]);
+      return /* @__PURE__ */ React.createElement("section", { className: "dsh-bg-settings", "aria-label": t("title") }, /* @__PURE__ */ React.createElement("style", null, css), /* @__PURE__ */ React.createElement("h2", null, t("title")), /* @__PURE__ */ React.createElement("p", { className: "bg-muted" }, t("hint")), /* @__PURE__ */ React.createElement("fieldset", { disabled: busy, "aria-busy": busy }, /* @__PURE__ */ React.createElement("div", { className: "bg-row" }, /* @__PURE__ */ React.createElement(Toggle, { label: t("enabled"), checked: draft.enabled, onChange: (enabled2) => change({ ...draft, enabled: enabled2 }) }), /* @__PURE__ */ React.createElement(Toggle, { label: t("entry"), checked: draft.showSidebarEntry, onChange: (showSidebarEntry) => change({ ...draft, showSidebarEntry }) })), /* @__PURE__ */ React.createElement("div", { className: "bg-tabs bg-row", role: "group", "aria-label": t("regions") }, REGION_NAMES.map((name) => /* @__PURE__ */ React.createElement(
+        Button,
+        {
+          key: name,
+          "data-region": name,
+          "aria-pressed": region === name,
+          variant: region === name ? "primary" : "ghost",
+          onClick: () => setRegion(name)
+        },
+        t(name)
+      ))), /* @__PURE__ */ React.createElement(Region, { key: `region-${revision}-${region}`, editor, region }), /* @__PURE__ */ React.createElement(Gallery, { key: `gallery-${revision}-${region}`, editor, region, compress, setCompress }), /* @__PURE__ */ React.createElement(Advanced, { key: revision, editor })), /* @__PURE__ */ React.createElement("div", { className: "bg-footer" }, /* @__PURE__ */ React.createElement("p", { role: "status", "aria-live": "polite", className: editor.isError ? "bg-error" : "bg-muted" }, editor.message), /* @__PURE__ */ React.createElement("div", { className: "bg-row" }, /* @__PURE__ */ React.createElement(Button, { className: "bg-primary", variant: "primary", disabled: busy, onClick: editor.save }, t("save")), /* @__PURE__ */ React.createElement(Button, { variant: "outline", onClick: editor.cancel }, t("cancel")), /* @__PURE__ */ React.createElement(Button, { disabled: busy, onClick: editor.reset }, t("reset")))));
+    };
+  }
+
+  // src/settings/messages.ts
+  var messages = {
+    title: ["\u80CC\u666F\u8BBE\u7F6E", "Background settings"],
+    hint: ["\u8C03\u6574\u540E\u5373\u65F6\u9884\u89C8\u3002\u53D6\u6D88\u6216\u79BB\u5F00\u8BBE\u7F6E\u9875\u4F1A\u6062\u590D\u4E0A\u6B21\u4FDD\u5B58\u7684\u914D\u7F6E\u3002", "Changes preview immediately. Cancel or leave this page to restore your saved settings."],
+    enabled: ["\u542F\u7528\u80CC\u666F\u63D2\u4EF6", "Enable backgrounds"],
+    entry: ["\u663E\u793A\u4FA7\u680F\u5165\u53E3", "Show sidebar entry"],
+    regions: ["\u80CC\u666F\u533A\u57DF", "Background region"],
+    fullscreen: ["\u5168\u5C40\u80CC\u666F", "Full screen"],
+    chat: ["\u804A\u5929\u533A\u57DF", "Chat"],
+    sidebar: ["\u4FA7\u8FB9\u680F", "Sidebar"],
+    regionEnabled: ["\u542F\u7528\u6B64\u533A\u57DF", "Enable this region"],
+    random: ["\u968F\u673A\u64AD\u653E", "Shuffle"],
+    opacity: ["\u56FE\u7247\u4E0D\u900F\u660E\u5EA6\uFF080\u20131\uFF09", "Image opacity (0\u20131)"],
+    interval: ["\u8F6E\u64AD\u95F4\u9694\uFF08\u79D2\uFF0C0 \u8868\u793A\u505C\u6B62\uFF09", "Interval (seconds, 0 to stop)"],
+    blur: ["\u6A21\u7CCA\u7A0B\u5EA6\uFF08\u50CF\u7D20\uFF09", "Blur (pixels)"],
+    transition: ["\u5207\u6362\u8FC7\u6E21\uFF08\u79D2\uFF09", "Transition (seconds)"],
+    opacitySlider: ["\u4E0D\u900F\u660E\u5EA6\u6ED1\u5757", "Opacity slider"],
+    intervalSlider: ["\u8F6E\u64AD\u95F4\u9694\u6ED1\u5757", "Interval slider"],
+    blurSlider: ["\u6A21\u7CCA\u7A0B\u5EA6\u6ED1\u5757", "Blur slider"],
+    transitionSlider: ["\u5207\u6362\u8FC7\u6E21\u6ED1\u5757", "Transition slider"],
+    size: ["\u56FE\u7247\u7F29\u653E\u65B9\u5F0F", "Image fit"],
+    customSize: ["\u81EA\u5B9A\u4E49\u56FE\u7247\u5C3A\u5BF8", "Custom image size"],
+    position: ["\u56FE\u7247\u4F4D\u7F6E", "Image position"],
+    leftSize: ["\u5DE6\u4FA7\u56FE\u7247\u7F29\u653E\u65B9\u5F0F", "Left image fit"],
+    leftCustomSize: ["\u5DE6\u4FA7\u81EA\u5B9A\u4E49\u56FE\u7247\u5C3A\u5BF8", "Custom left image size"],
+    leftPosition: ["\u5DE6\u4FA7\u56FE\u7247\u4F4D\u7F6E", "Left image position"],
+    rightSize: ["\u53F3\u4FA7\u56FE\u7247\u7F29\u653E\u65B9\u5F0F", "Right image fit"],
+    rightCustomSize: ["\u53F3\u4FA7\u81EA\u5B9A\u4E49\u56FE\u7247\u5C3A\u5BF8", "Custom right image size"],
+    rightPosition: ["\u53F3\u4FA7\u56FE\u7247\u4F4D\u7F6E", "Right image position"],
+    fitHeight: ["\u9AD8\u5EA6\u94FA\u6EE1\uFF0C\u5BBD\u5EA6\u81EA\u9002\u5E94", "Fit height, auto width"],
+    fitWidth: ["\u5BBD\u5EA6\u94FA\u6EE1\uFF0C\u9AD8\u5EA6\u81EA\u9002\u5E94", "Fit width, auto height"],
+    cover: ["\u7B49\u6BD4\u4F8B\u94FA\u6EE1\uFF08\u88C1\u526A\uFF09", "Cover (crop to fit)"],
+    contain: ["\u5B8C\u6574\u663E\u793A\uFF08\u53EF\u80FD\u7559\u767D\uFF09", "Contain (show entire image)"],
+    stretch: ["\u6309\u5BBD\u9AD8\u94FA\u6EE1\uFF08\u62C9\u4F38\uFF09", "Stretch to fill"],
+    custom: ["\u81EA\u5B9A\u4E49\u5C3A\u5BF8", "Custom size"],
+    rightLayout: ["\u53F3\u4FA7\u9762\u677F\u56FE\u7247\u5E03\u5C40", "Right panel layout"],
+    rightHint: ["\u4F1A\u8BDD\u5217\u8868\u6CBF\u7528\u5DE6\u4FA7\u80CC\u666F\u3002\u53F3\u4FA7\u5171\u7528\u56FE\u5E93\u3001\u72EC\u7ACB\u9009\u56FE\uFF0C\u7F29\u653E\u548C\u4F4D\u7F6E\u4E0D\u53D7\u5355\u56FE\u5E03\u5C40\u5F71\u54CD\u3002", "The session list uses the left background. Right panels share the gallery, but pick images independently and ignore per-image size and position."],
+    resetRight: ["\u6062\u590D\u53F3\u4FA7\u94FA\u6EE1", "Reset right panel fit"],
+    resetRightDone: ["\u53F3\u4FA7\u5DF2\u6062\u590D\u9AD8\u5EA6\u94FA\u6EE1\uFF0C\u4F4D\u7F6E\u5DF2\u5C45\u4E2D\u3002", "Right panels now fit the image height and center it."],
+    images: ["\u56FE\u7247\u5217\u8868\uFF08{count}\uFF09", "Images ({count})"],
+    address: ["\u56FE\u7247\u5730\u5740", "Image URL"],
+    add: ["\u6DFB\u52A0\u56FE\u7247\u5730\u5740", "Add URL"],
+    addressHint: ["\u8BF7\u8F93\u5165 HTTP \u6216 HTTPS \u56FE\u7247\u5730\u5740\u3002", "Enter an HTTP or HTTPS image URL."],
+    import: ["\u5BFC\u5165\u672C\u5730\u56FE\u7247", "Import local images"],
+    compress: ["\u5BFC\u5165\u65F6\u538B\u7F29\u56FE\u7247", "Compress images on import"],
+    image: ["\u56FE\u7247 {index}", "Image {index}"],
+    localImage: ["\u672C\u5730\u56FE\u7247 {index}", "Local image {index}"],
+    notImage: ["{file} \u4E0D\u662F\u56FE\u7247\u6587\u4EF6\u3002", "{file} is not an image."],
+    failed: ["\u56FE\u7247\u52A0\u8F7D\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u5730\u5740\u6216\u91CD\u65B0\u5BFC\u5165\u3002", "Image unavailable. Check the URL or import the file again."],
+    remoteFailed: ["\u8FDC\u7A0B\u56FE\u7247\u52A0\u8F7D\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u94FE\u63A5\u6216\u7F51\u7EDC\u3002", "Remote image unavailable. Check the link or your connection."],
+    preview: ["\u9884\u89C8\u539F\u56FE", "Preview original"],
+    close: ["\u5173\u95ED\u9884\u89C8", "Close preview"],
+    select: ["\u8BBE\u4E3A\u5F53\u524D\u56FE\u7247", "Show now"],
+    up: ["\u4E0A\u79FB", "Move up"],
+    down: ["\u4E0B\u79FB", "Move down"],
+    remove: ["\u79FB\u9664", "Remove"],
+    style: ["\u5355\u56FE\u6837\u5F0F", "Image style"],
+    override: ["\u5DF2\u81EA\u5B9A\u4E49", "Customized"],
+    resetStyle: ["\u6062\u590D\u533A\u57DF\u6837\u5F0F", "Use region style"],
+    imageOpacity: ["\u5355\u56FE\u4E0D\u900F\u660E\u5EA6\uFF080\u20131\uFF09", "Individual opacity (0\u20131)"],
+    imageBlur: ["\u5355\u56FE\u6A21\u7CCA\u7A0B\u5EA6\uFF08\u50CF\u7D20\uFF09", "Individual blur (pixels)"],
+    imageSize: ["\u5355\u56FE\u7F29\u653E\u65B9\u5F0F", "Individual image fit"],
+    imageCustomSize: ["\u5355\u56FE\u81EA\u5B9A\u4E49\u5C3A\u5BF8", "Individual custom size"],
+    imagePosition: ["\u5355\u56FE\u4F4D\u7F6E", "Individual image position"],
+    imageOpacitySlider: ["\u5355\u56FE\u4E0D\u900F\u660E\u5EA6\u6ED1\u5757", "Individual opacity slider"],
+    imageBlurSlider: ["\u5355\u56FE\u6A21\u7CCA\u7A0B\u5EA6\u6ED1\u5757", "Individual blur slider"],
+    added: ["\u56FE\u7247\u5DF2\u6DFB\u52A0\u3002", "Image added."],
+    imported: ["\u5DF2\u5BFC\u5165 {count} \u5F20\u56FE\u7247\u3002", "Imported images: {count}."],
+    save: ["\u4FDD\u5B58\u5E76\u5E94\u7528", "Save and apply"],
+    saved: ["\u80CC\u666F\u914D\u7F6E\u5DF2\u4FDD\u5B58\u5E76\u5E94\u7528\u3002", "Background settings saved and applied."],
+    reset: ["\u6062\u590D\u9ED8\u8BA4\u914D\u7F6E", "Restore defaults"],
+    resetDone: ["\u6B63\u5728\u9884\u89C8\u9ED8\u8BA4\u914D\u7F6E\u3002", "Previewing default settings."],
+    cancel: ["\u53D6\u6D88", "Cancel"],
+    cancelled: ["\u5DF2\u6062\u590D\u4E0A\u6B21\u4FDD\u5B58\u7684\u914D\u7F6E\u3002", "Restored saved settings."],
+    advanced: ["\u9AD8\u7EA7\u53C2\u6570 JSON / \u5BFC\u5165\u5BFC\u51FA", "Advanced JSON / Import and export"],
+    jsonHint: ["\u7F16\u8F91\u540E\u70B9\u51FB\u201C\u8F7D\u5165 JSON\u201D\u9884\u89C8\uFF0C\u518D\u4FDD\u5B58\u3002\u9ED8\u8BA4\u4EC5\u5BFC\u51FA\u672C\u673A\u56FE\u7247\u5F15\u7528\uFF1B\u8DE8\u8BBE\u5907\u4F7F\u7528\u65F6\u8BF7\u52FE\u9009\u5D4C\u5165\u56FE\u7247\u3002", "Select Load JSON to preview edits, then save. Exports use local references by default. Embed images to use them on another device."],
+    json: ["\u80CC\u666F\u914D\u7F6E JSON", "Background settings JSON"],
+    loadJson: ["\u8F7D\u5165 JSON", "Load JSON"],
+    importJson: ["\u5BFC\u5165\u914D\u7F6E JSON", "Import JSON file"],
+    jsonLoaded: ["JSON \u5DF2\u8F7D\u5165\uFF0C\u6B63\u5728\u9884\u89C8\u3002", "Previewing settings from JSON."],
+    export: ["\u5BFC\u51FA\u914D\u7F6E", "Export settings"],
+    inline: ["\u5BFC\u51FA\u65F6\u5D4C\u5165\u672C\u5730\u56FE\u7247", "Embed local images on export"],
+    exported: ["\u914D\u7F6E\u5DF2\u5BFC\u51FA\u3002", "Settings exported."],
+    busy: ["\u6B63\u5728\u5904\u7406\u2026", "Working\u2026"],
+    readError: ["\u65E0\u6CD5\u8BFB\u53D6\u5DF2\u4FDD\u5B58\u7684\u80CC\u666F\u914D\u7F6E\uFF0C\u5F53\u524D\u4F7F\u7528\u9ED8\u8BA4\u914D\u7F6E\u3002\u8BF7\u68C0\u67E5\u540E\u91CD\u65B0\u4FDD\u5B58\u3002\n{error}", "Could not read saved backgrounds. Review the default settings and save again.\n{error}"],
+    saveError: ["\u80CC\u666F\u914D\u7F6E\u4FDD\u5B58\u5931\u8D25\u3002\u8BF7\u68C0\u67E5\u5176\u4ED6\u9875\u9762\u662F\u5426\u5DF2\u4FDD\u5B58\u66F4\u6539\uFF0C\u4EE5\u53CA\u672C\u673A\u5B58\u50A8\u7A7A\u95F4\u662F\u5426\u5145\u8DB3\u3002\n{error}", "Could not save backgrounds. Check for changes saved in another window and available storage space.\n{error}"],
+    invalid: ["\u80CC\u666F\u914D\u7F6E\u65E0\u6548\u3002\u8BF7\u68C0\u67E5\u4EE5\u4E0B\u5B57\u6BB5\uFF1A\n{error}", "Invalid background settings. Check these fields:\n{error}"],
+    invalidJson: ["JSON \u683C\u5F0F\u9519\u8BEF\u3002\u8BF7\u68C0\u67E5\u8BED\u6CD5\u3002\n{error}", "Invalid JSON. Check the syntax.\n{error}"],
+    error: ["\u64CD\u4F5C\u5931\u8D25\uFF1A{error}", "Could not complete the action: {error}"]
+  };
+  var settingsMessages = { zh: {}, en: {} };
+  for (const [key, [zh, en]] of Object.entries(messages)) {
+    settingsMessages.zh[`ui.${key}`] = zh;
+    settingsMessages.en[`ui.${key}`] = en;
   }
 
   // src/client.ts
@@ -1717,126 +2987,37 @@ ${issues.join("\n")}`);
     id: "dsh-background-ari",
     factory(require2) {
       const React = require2("react");
+      let primitives = {};
+      try {
+        primitives = require2("@deepseek-ai/dsh-client-ui-primitives") ?? {};
+      } catch {
+      }
       return {
         inject: ["slots"],
         apply(ctx) {
           ctx.effect(() => {
-            const store = createConfigStore(window);
-            const renderer = mountBackgrounds(document, store.load().config);
-            const unsubscribe = store.subscribe((config) => renderer.update(config));
-            const disposeSettingsIcon = mountSettingsIcon(document, icon_default);
-            function BackgroundIcon({ size }) {
-              return React.createElement("img", {
-                src: icon_default,
-                alt: "",
-                "aria-hidden": true,
-                draggable: false,
-                width: size,
-                height: size,
-                style: { display: "block", objectFit: "contain" }
-              });
+            const app = createApplication(window);
+            try {
+              const uninstall = installHost(
+                ctx,
+                React,
+                icon_default,
+                app.actions,
+                settingsMessages,
+                (language) => createSettingsPanel(React, primitives, language, app.createSession)
+              );
+              return () => {
+                try {
+                  uninstall();
+                } finally {
+                  app.dispose();
+                }
+              };
+            } catch (error) {
+              app.dispose();
+              throw error;
             }
-            function useBackgroundSettingsContainer() {
-              const container = React.useRef(null);
-              React.useEffect(() => {
-                const parent = container.current;
-                if (!parent) return;
-                let panel;
-                let saving = false;
-                const renderPanel = () => {
-                  const selectedRegion = panel?.querySelector('button[data-region][aria-pressed="true"]')?.dataset.region;
-                  const saved = store.load();
-                  const next = createSettingsPanel(document, saved.config, (config) => {
-                    saving = true;
-                    try {
-                      store.save(config);
-                    } finally {
-                      saving = false;
-                    }
-                  });
-                  if (selectedRegion) {
-                    const selectedTab = Array.from(next.querySelectorAll("button[data-region]")).find((button) => button.dataset.region === selectedRegion);
-                    selectedTab?.click();
-                  }
-                  if (saved.error) {
-                    const notice = document.createElement("p");
-                    notice.setAttribute("role", "alert");
-                    notice.textContent = saved.error;
-                    next.prepend(notice);
-                  }
-                  if (panel) panel.replaceWith(next);
-                  else parent.append(next);
-                  panel = next;
-                };
-                renderPanel();
-                const unsubscribePanel = store.subscribe(() => {
-                  if (!saving) renderPanel();
-                });
-                return () => {
-                  unsubscribePanel();
-                  panel?.remove();
-                };
-              }, []);
-              return container;
-            }
-            function BackgroundSettings() {
-              const container = useBackgroundSettingsContainer();
-              return React.createElement("div", {
-                ref: container,
-                style: { height: "100%", minHeight: 0, overflow: "auto" },
-                "data-dsh-background-settings": ""
-              });
-            }
-            function BackgroundPage() {
-              const container = useBackgroundSettingsContainer();
-              return React.createElement("div", {
-                ref: container,
-                style: {
-                  display: "flex",
-                  flexDirection: "column",
-                  alignItems: "center",
-                  height: "100%",
-                  minHeight: 0,
-                  minWidth: 0,
-                  overflow: "auto",
-                  boxSizing: "border-box",
-                  padding: "24px",
-                  paddingTop: document.documentElement.dataset.platform === "darwin" ? "calc(24px + var(--dsh-frame-top-clearance, 0px))" : "24px"
-                },
-                "data-dsh-background-settings": ""
-              });
-            }
-            const unregisterMain = ctx.slots.inject("main", () => ctx.slots.register({
-              name: "main",
-              key: "dsh-background"
-            }, BackgroundPage));
-            const unregisterSidebar = ctx.slots.inject("sidebar.panellist", () => ctx.slots.register({
-              name: "sidebar.panellist",
-              id: "dsh-background",
-              order: 20,
-              label: "\u80CC\u666F\u8BBE\u7F6E"
-            }, BackgroundIcon));
-            const unregisterSettings = ctx.slots.inject("settings.section", () => ctx.slots.register({
-              name: "settings.section",
-              id: "dsh-background",
-              order: 35,
-              label: "\u80CC\u666F / Background"
-            }, BackgroundSettings));
-            const unregisterSettingsIcon = ctx.slots.inject("settings.section.icon", () => ctx.slots.register({
-              name: "settings.section.icon",
-              id: "dsh-background"
-            }, BackgroundIcon));
-            return () => {
-              unregisterSettingsIcon();
-              disposeSettingsIcon();
-              unregisterSettings();
-              unregisterSidebar();
-              unregisterMain();
-              unsubscribe();
-              renderer.dispose();
-              store.dispose();
-            };
-          }, "dsh-background: preferences, surfaces, background page, and settings");
+          }, "dsh-background: browser preferences, rendering and host integration");
         }
       };
     }

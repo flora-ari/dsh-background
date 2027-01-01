@@ -1,76 +1,90 @@
-const LAYOUT_ELEMENTS = "div, main, section, aside, article, header, footer, nav, form, ul, ol, li";
+export const PLUGIN_SEAT = '[data-slot="main"] > *, [data-slot="sidebar.right.pane.tab"] > *, [data-dsh-plugin]';
+const MARKER = 'data-dsh-plugin-surface';
+const LAYOUT_ELEMENTS = 'div, main, section, aside, article, header, footer, nav, form, ul, ol, li';
 const NATIVE_CONTENT = '[data-slot="main.conversation"], [data-testid="task-manager-page"], [data-slot="conversation.chat.flow"], [data-chat-node-key]';
 const FOREGROUND = [
-  "button", "a", "input", "textarea", "select", "option", "pre", "code", "figure", "table",
+  'button', 'a', 'input', 'textarea', 'select', 'option', 'pre', 'code', 'figure', 'table',
   '[contenteditable]:not([contenteditable="false"])',
   '[role="button"]', '[role="checkbox"]', '[role="switch"]', '[role="tab"]',
   '[role="menu"]', '[role="listbox"]', '[role="dialog"]', '[role="alertdialog"]',
   '[role="tooltip"]', '[role="status"]', '[role="alert"]', '[role="img"]',
   '[aria-selected="true"]', '[aria-pressed="true"]',
-].join(", ");
+].join(', ');
 
-/** Collect layout fills in plugin seats, regardless of the plugin's name or CSS hash. */
-export function pluginSurfaceStyles(
-  document: Document,
-  hosts: HTMLElement[],
-  owned: (node: Node) => boolean,
-): Map<HTMLElement, Record<string, string>> {
+function neutral(style: CSSStyleDeclaration): boolean {
+  if (style.backgroundImage.includes('url(')) return false;
+  const color = style.backgroundColor;
+  const rgb = color.match(/^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/);
+  if (!rgb) return !color || color === 'transparent';
+  const channels = rgb.slice(1, 4).map(Number);
+  return Math.max(...channels) - Math.min(...channels) <= 24;
+}
+
+function isPanel(style: CSSStyleDeclaration): boolean {
+  return [style.borderRadius, style.borderTopLeftRadius, style.borderTopRightRadius, style.borderBottomLeftRadius,
+    style.borderBottomRightRadius, style.borderTopWidth, style.borderRightWidth, style.borderBottomWidth,
+    style.borderLeftWidth].some(value => parseFloat(value) > 0);
+}
+
+/** Only unknown plugin layouts require inspecting computed fills and card boundaries. */
+export function createPluginSurfaces(document: Document, owner: string, restore: (element: HTMLElement) => void) {
   const window = document.defaultView!;
+  const marked = new Map<HTMLElement, string | null>();
   const roots = new Set<HTMLElement>();
-  const desired = new Map<HTMLElement, Record<string, string>>();
-  const panels = new Set<HTMLElement>();
-  const clear = { "background-color": "transparent", "background-image": "none" };
 
-  for (const host of hosts) {
-    const candidates = host.querySelectorAll([
-      '[data-slot="main"] > *',
-      '[data-slot="sidebar.right.pane.tab"] > *',
-      '[data-dsh-plugin]',
-    ].join(", "));
-    for (const root of candidates) {
-      if (!(root instanceof window.HTMLElement) || owned(root) || root.closest(FOREGROUND)
-        || root.matches(NATIVE_CONTENT) || root.closest(NATIVE_CONTENT)
-        || root.querySelector(NATIVE_CONTENT)) continue;
-      roots.add(root);
+  function clear() {
+    for (const [node, value] of marked) {
+      restore(node);
+      if (value === null) node.removeAttribute(MARKER);
+      else node.setAttribute(MARKER, value);
     }
+    marked.clear();
+    roots.clear();
   }
 
-  for (const root of roots) {
-    // One walk per page, even when it exposes a plugin marker inside a slot root.
-    if ([...roots].some(other => other !== root && other.contains(root))) continue;
-    const parent = root.parentElement;
-    if (parent?.matches('[data-slot="main"], [data-slot="sidebar.right.pane.tab"]')) {
-      desired.set(parent, clear);
-    }
-    for (const surface of [root, ...root.querySelectorAll(LAYOUT_ELEMENTS)]) {
-      if (!(surface instanceof window.HTMLElement) || owned(surface)
-        || surface.closest(FOREGROUND) || surface.closest(NATIVE_CONTENT)) continue;
-      const computed = window.getComputedStyle(surface);
-      if (surface !== root) {
-        // Keep artwork and semantic color fills. Transparent nodes remain eligible
-        // after our override, so MutationObserver reconciliation never oscillates.
-        if (computed.backgroundImage.includes("url(")) continue;
-        const color = computed.backgroundColor;
-        const rgb = color.match(/^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/);
-        if (rgb) {
-          const channels = rgb.slice(1, 4).map(Number);
-          if (Math.max(...channels) - Math.min(...channels) > 24) continue;
-        } else if (color && color !== "transparent") continue;
+  function update(hosts: HTMLElement[]) {
+    // Measure native fills, not the transparent override from the previous pass.
+    clear();
+    const desired = new Map<HTMLElement, 'clear' | 'glass' | 'nested'>();
+    const panels = new Set<HTMLElement>();
+    for (const host of hosts) {
+      for (const root of host.querySelectorAll(PLUGIN_SEAT)) {
+        if (!(root instanceof window.HTMLElement) || root.hasAttribute('data-dsh-background-owner')
+          || root.closest(FOREGROUND) || root.closest(NATIVE_CONTENT) || root.querySelector(NATIVE_CONTENT)) continue;
+        roots.add(root);
       }
-      desired.set(surface, clear);
-      const rounded = [computed.borderTopLeftRadius, computed.borderTopRightRadius,
-        computed.borderBottomLeftRadius, computed.borderBottomRightRadius].some(value => parseFloat(value) > 0);
-      const bordered = [computed.borderTopWidth, computed.borderRightWidth,
-        computed.borderBottomWidth, computed.borderLeftWidth].some(value => parseFloat(value) > 0);
-      if (surface !== root && surface.children.length > 0 && (rounded || bordered)) panels.add(surface);
+    }
+    for (const root of roots) {
+      if ([...roots].some(other => other !== root && other.contains(root))) continue;
+      const parent = root.parentElement;
+      if (parent?.matches('[data-slot="main"], [data-slot="sidebar.right.pane.tab"]')) desired.set(parent, 'clear');
+      desired.set(root, 'clear');
+      for (const surface of root.querySelectorAll(LAYOUT_ELEMENTS)) {
+        if (!(surface instanceof window.HTMLElement) || surface.hasAttribute('data-dsh-background-owner')
+          || surface.closest(FOREGROUND) || surface.closest(NATIVE_CONTENT)) continue;
+        const style = window.getComputedStyle(surface);
+        if (!neutral(style)) continue;
+        if (!surface.children.length || !isPanel(style)) {
+          desired.set(surface, 'clear');
+          continue;
+        }
+        panels.add(surface);
+        let ancestor = surface.parentElement;
+        while (ancestor && !panels.has(ancestor)) ancestor = ancestor.parentElement;
+        desired.set(surface, ancestor ? 'nested' : 'glass');
+      }
+    }
+    for (const [node, kind] of desired) {
+      marked.set(node, node.getAttribute(MARKER));
+      node.setAttribute(MARKER, `${owner}-${kind}`);
     }
   }
 
-  for (const panel of panels) {
-    let parent = panel.parentElement;
-    while (parent && !panels.has(parent)) parent = parent.parentElement;
-    // Match message-block glass, without blurring text or compounding nested cards.
-    desired.set(panel, { ...clear, "backdrop-filter": parent ? "none" : "blur(6px)" });
-  }
-  return desired;
+  return {
+    update, clear,
+    contains(node: Element) {
+      for (const root of roots) if (root.contains(node)) return true;
+      return false;
+    },
+  };
 }

@@ -20,6 +20,7 @@ it('registers the main page, sidebar and Settings with a native icon and release
   let release: (() => void) | undefined
   const createElement = vi.fn((type, props) => ({ type, props }))
   const plugin = registration.factory(() => ({ createElement, useRef: vi.fn(), useEffect: vi.fn() }))
+  expect(plugin.inject).toEqual(['slots'])
   plugin.apply({
     effect: (effect: () => () => void) => { release = effect(); return release },
     slots: {
@@ -27,7 +28,8 @@ it('registers the main page, sidebar and Settings with a native icon and release
       register: (options: any, component: any) => { seats.push({ options, component }); const dispose = vi.fn(); disposers.push(dispose); return dispose },
     },
   })
-  expect(seats.map(seat => seat.options.name).sort()).toEqual(['main', 'settings.section', 'settings.section.icon', 'sidebar.panellist'])
+  expect(seats.map(seat => seat.options.name).sort()).toEqual(['main', 'plugins.bundle.config', 'settings.section', 'settings.section.icon', 'sidebar.panellist'])
+  expect(seats.find(seat => seat.options.name === 'plugins.bundle.config').options.key).toBe('dsh-background-ari')
   const main = seats.find(seat => seat.options.name === 'main')
   const sidebar = seats.find(seat => seat.options.name === 'sidebar.panellist')
   const settings = seats.find(seat => seat.options.name === 'settings.section')
@@ -35,7 +37,7 @@ it('registers the main page, sidebar and Settings with a native icon and release
   const settingsIcon = seats.find(seat => seat.options.name === 'settings.section.icon')
   expect(settingsIcon.options.id).toBe(settings.options.id)
   expect(settingsIcon.component).toBe(sidebar.component)
-  expect(disposers).toHaveLength(4)
+  expect(disposers).toHaveLength(5)
   expect(main.options.key).toBe(sidebar.options.id)
   expect(sidebar.options.label).toBe('背景设置')
   const page = main.component()

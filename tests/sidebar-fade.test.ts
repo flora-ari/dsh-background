@@ -18,12 +18,12 @@ it.each(['fullscreen', 'sidebar'] as const)('clears the DSH 0.4 fade only while 
   const config = normalizeConfig({ [region]: { images: ['https://example.test/wallpaper.png'] } })
   const controller = mountBackgrounds(document, config)
   try {
-    expect(fade.style.backgroundImage).toBe('none')
+    expect(getComputedStyle(fade).backgroundImage).toBe('none')
     expect(unrelated.style.backgroundImage).toBe('')
     controller.update(normalizeConfig({ enabled: false }))
     expect(fade.style.backgroundImage).toBe(original)
     controller.update(config)
-    expect(fade.style.backgroundImage).toBe('none')
+    expect(getComputedStyle(fade).backgroundImage).toBe('none')
   } finally {
     controller.dispose()
   }
@@ -46,9 +46,9 @@ it('reveals global wallpaper through the DSH 0.4 center column and dock without 
     fullscreen: { images: ['https://example.test/wallpaper.png'] },
   }))
   try {
-    expect(center.style.backgroundColor).toBe('transparent')
-    expect(dock.style.backgroundColor).toBe('transparent')
-    expect(dock.querySelector('button')!.style.backgroundColor).toBe('blue')
+    expect(getComputedStyle(center).backgroundColor).toBe('rgba(0, 0, 0, 0)')
+    expect(getComputedStyle(dock).backgroundColor).toBe('rgba(0, 0, 0, 0)')
+    expect(getComputedStyle(dock.querySelector('button')!).backgroundColor).toBe('rgb(0, 0, 255)')
     controller.update(normalizeConfig({ enabled: false }))
     expect(center.style.backgroundColor).toBe('black')
     expect(center.style.getPropertyPriority('background-color')).toBe('important')

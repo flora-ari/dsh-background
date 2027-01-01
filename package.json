@@ -21,15 +21,19 @@
     "carousel"
   ],
   "engines": {
-    "node": ">=22.19.0"
+    "node": ">=22.19.0",
+    "dsh": ">=0.2.0-rc.2 <1 || 0.2.1-alpha.1 || >=0.4.0-rc.2 <0.4.0"
   },
   "exports": {
     ".": "./dist/index.js",
     "./client": "./dist/client.js",
-    "./icon": "./asset/icon.png"
+    "./icon": "./asset/icon.png",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
   },
   "files": [
     "dist",
+    "locale/*.json",
     "asset/icon.png",
     "cordis.patch.yml",
     "examples",
@@ -37,12 +41,12 @@
     "LICENSE"
   ],
   "dsh": {
+    "manifestVersion": 1,
     "bundle": {
       "patch": "./cordis.patch.yml"
     },
     "client": {
       "platform": "web",
-      "immediately": true,
       "inject": [
         "@deepseek-ai/dsh-client-ui-layout",
         "@deepseek-ai/dsh-client-ui-sidebar",
@@ -62,8 +66,13 @@
   "devDependencies": {
     "@playwright/test": "^1.63.0",
     "@types/node": "^24.0.0",
+    "@types/react": "^18.3.28",
+    "@types/react-dom": "^18.3.7",
     "esbuild": "^0.28.2",
+    "fake-indexeddb": "^6.2.9",
     "jsdom": "^29.1.1",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
     "typescript": "^6.0.3",
     "vitest": "^4.1.8"
   }

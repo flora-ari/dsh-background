@@ -42,6 +42,7 @@ export interface SidebarConfig extends RegionConfig {
 
 export interface BackgroundConfig {
   enabled: boolean;
+  showSidebarEntry: boolean;
   fullscreen: RegionConfig;
   chat: RegionConfig;
   sidebar: SidebarConfig;
@@ -82,6 +83,7 @@ function defaultRightSidebarLayout(): RightSidebarLayout {
 export function createDefaultConfig(): BackgroundConfig {
   return {
     enabled: true,
+    showSidebarEntry: true,
     fullscreen: defaultRegion(),
     chat: defaultRegion(),
     sidebar: { ...defaultRegion(), right: defaultRightSidebarLayout() },
@@ -97,7 +99,7 @@ const RIGHT_SIDEBAR_LAYOUT_KEYS = new Set(["size", "position"]);
 const IMAGE_STYLE_KEYS = new Set(["opacity", "size", "position", "blur"]);
 // Accept the retired field when reading v0.1.0 preferences; the session list
 // now shares its sidebar surface, so no independent setting is emitted.
-const CONFIG_KEYS = new Set<string>(["enabled", ...REGION_NAMES, "sessionList"]);
+const CONFIG_KEYS = new Set<string>(["enabled", "showSidebarEntry", ...REGION_NAMES, "sessionList"]);
 const NUMBER_WITH_UNIT = "(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:px|%|em|rem|vh|vw|vmin|vmax)";
 const NONNEGATIVE_LENGTH = new RegExp(`^(?:${NUMBER_WITH_UNIT}|0(?:\\.0+)?)$`);
 const POSITION_LENGTH = new RegExp(`^[+-]?(?:${NUMBER_WITH_UNIT}|0(?:\\.0+)?)$`);
@@ -203,6 +205,7 @@ function readImage(value: unknown, path: string, issues: string[]): string {
     return "";
   }
   const source = value.trim();
+  if (/^idb:\/\/[A-Za-z0-9_-]{1,128}$/.test(source)) return source;
   if (/^data:image\/[a-z0-9.+-]+(?:;[^,\r\n]*)?,[\s\S]+$/i.test(source)) return source;
   try {
     const url = new URL(source);
@@ -210,7 +213,7 @@ function readImage(value: unknown, path: string, issues: string[]): string {
   } catch {
     // Report an actionable error below, including unsupported local file paths.
   }
-  issues.push(`${path}: only http://, https://, and data:image URLs are supported; import local files through the settings page`);
+  issues.push(`${path}: only http://, https://, idb:// and data:image URLs are supported; import local files through the settings page`);
   return "";
 }
 
@@ -292,6 +295,7 @@ export function normalizeConfig(input: unknown): BackgroundConfig {
   checkKeys(input, CONFIG_KEYS, "", issues);
   const result: BackgroundConfig = {
     enabled: readBoolean(input.enabled, true, "enabled", issues),
+    showSidebarEntry: readBoolean(input.showSidebarEntry, true, "showSidebarEntry", issues),
     fullscreen: readRegion(input.fullscreen, "fullscreen", issues),
     chat: readRegion(input.chat, "chat", issues),
     sidebar: readSidebar(input.sidebar, issues),

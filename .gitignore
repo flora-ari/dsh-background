@@ -1,5 +1,8 @@
 node_modules/
-tests/
+/tests/*
+!/tests/*.test.ts
+!/tests/*.config.ts
+!/tests/browser/
 coverage/
 playwright-report/
 test-results/

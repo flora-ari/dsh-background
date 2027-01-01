@@ -1,8 +1,4 @@
-interface ImageMount {
-  host: HTMLElement;
-  layer: HTMLDivElement;
-  planes: [HTMLDivElement, HTMLDivElement];
-}
+import type { ImageMount } from './render/carousel.js';
 
 interface ImageScene {
   scene: HTMLDivElement;
@@ -11,37 +7,48 @@ interface ImageScene {
 }
 
 interface ComposerImage {
-  kind: "composer" | "settings";
+  kind: 'composer' | 'settings';
   clip: HTMLDivElement;
   scenes: Map<ImageMount, ImageScene>;
-  saved: { property: string; value: string; priority: string }[];
+  position?: { value: string; priority: string };
   attribute: string | null;
 }
 
+const CARD = '[data-composer-seat][data-conversation-region="composer"] [data-composer-card]';
+const MENU = '[data-trigger-menu][data-menu-material]';
+const PANEL = '[data-shortcut-modal="settings"]';
+export const FLOATING_SURFACES = `[data-composer-card], ${MENU}, ${PANEL}`;
+
 /** Paint only wallpaper behind floating surfaces, never underlying application text. */
-export function createComposerBackgrounds(document: Document, owner: string) {
+export function createComposerBackgrounds(document: Document, owner: string, queue: () => void) {
   const window = document.defaultView!;
   const images = new Map<HTMLElement, ComposerImage>();
   const observed = new Set<Element>();
-  const resize = typeof window.ResizeObserver === "function" ? new window.ResizeObserver(queue) : undefined;
-  let mounts: ImageMount[] = [];
-  let disposed = false;
-  let queued = false;
+  const resize = typeof window.ResizeObserver === 'function' ? new window.ResizeObserver(queue) : undefined;
+  const settingsMarker = 'data-dsh-settings-open';
+  const previous = document.documentElement.getAttribute(settingsMarker);
 
   function ownedDiv(marker: string): HTMLDivElement {
-    const node = document.createElement("div");
-    node.setAttribute(marker, "");
-    node.setAttribute("data-dsh-background-owner", owner);
+    const node = document.createElement('div');
+    node.setAttribute(marker, '');
+    node.setAttribute('data-dsh-background-owner', owner);
     return node;
+  }
+
+  function settingsOpen(open: boolean) {
+    if (open) document.documentElement.setAttribute(settingsMarker, owner);
+    else if (document.documentElement.getAttribute(settingsMarker) === owner) {
+      if (previous === null) document.documentElement.removeAttribute(settingsMarker);
+      else document.documentElement.setAttribute(settingsMarker, previous);
+    }
   }
 
   function remove(surface: HTMLElement): void {
     const image = images.get(surface);
     if (!image) return;
     image.clip.remove();
-    for (const { property, value, priority } of image.saved) {
-      if (value === "") surface.style.removeProperty(property);
-      else surface.style.setProperty(property, value, priority);
+    if (image.position && surface.style.position === 'relative') {
+      surface.style.setProperty('position', image.position.value, image.position.priority);
     }
     const marker = `data-dsh-${image.kind}-surface`;
     if (image.attribute === null) surface.removeAttribute(marker);
@@ -49,38 +56,25 @@ export function createComposerBackgrounds(document: Document, owner: string) {
     images.delete(surface);
   }
 
-  function add(surface: HTMLElement, kind: ComposerImage["kind"]): ComposerImage {
-    // Settings' tint and card fills belong to the renderer; do not save/restore
-    // the same properties in both controllers when a portal closes or disables.
-    const styles: Record<string, string> = { "backdrop-filter": "none", isolation: "isolate" };
-    if (kind === "composer") {
-      styles["background-color"] = "transparent";
-      styles["background-image"] = "none";
+  function add(surface: HTMLElement, kind: ComposerImage['kind']): ComposerImage {
+    let position: ComposerImage['position'];
+    if (['static', ''].includes(window.getComputedStyle(surface).position)) {
+      position = { value: surface.style.position, priority: surface.style.getPropertyPriority('position') };
+      surface.style.setProperty('position', 'relative', 'important');
     }
-    if (surface.hasAttribute("data-trigger-menu")) {
-      // MenuSurface's own material and bottom fade must not sample the history.
-      styles["--dsw-menu-surface-fill"] = "transparent";
-      styles["--dsw-menu-backdrop-filter"] = "none";
-      styles["--dsw-specific-menu"] = "transparent";
-    }
-    if (["static", ""].includes(window.getComputedStyle(surface).position)) styles.position = "relative";
-    const saved = Object.keys(styles).map(property => ({
-      property, value: surface.style.getPropertyValue(property), priority: surface.style.getPropertyPriority(property),
-    }));
-    for (const [property, value] of Object.entries(styles)) surface.style.setProperty(property, value, "important");
     const clip = ownedDiv(`data-dsh-${kind}-background`);
-    clip.setAttribute("aria-hidden", "true");
+    clip.setAttribute('aria-hidden', 'true');
     Object.assign(clip.style, {
-      position: "absolute", inset: "0px", overflow: "hidden", borderRadius: "inherit",
-      zIndex: "-1", pointerEvents: "none", userSelect: "none",
-      // Opacity and transparent PNGs must composite over the theme, not chat text.
-      backgroundColor: "var(--dsw-alias-bg-base, Canvas)",
+      position: 'absolute', inset: '0px', overflow: 'hidden', borderRadius: 'inherit',
+      zIndex: '-1', pointerEvents: 'none', userSelect: 'none',
+      // Transparent images must composite over the theme rather than chat or sidebar text.
+      backgroundColor: 'var(--dsw-alias-bg-base, Canvas)',
     });
     surface.prepend(clip);
     const marker = `data-dsh-${kind}-surface`;
     const attribute = surface.getAttribute(marker);
     surface.setAttribute(marker, owner);
-    const image: ComposerImage = { kind, clip, scenes: new Map(), saved, attribute };
+    const image: ComposerImage = { kind, clip, scenes: new Map(), position, attribute };
     images.set(surface, image);
     return image;
   }
@@ -91,43 +85,56 @@ export function createComposerBackgrounds(document: Document, owner: string) {
       const css = plane.style.cssText;
       if (image.paint[index] === css) return;
       image.paint[index] = css;
-      const copy = image.planes[index]!;
+      const copy = image.planes[index];
       copy.style.cssText = css;
-      copy.style.position = "absolute";
-      copy.style.backgroundRepeat = "no-repeat";
-      copy.style.pointerEvents = "none";
+      copy.style.position = 'absolute';
+      copy.style.backgroundRepeat = 'no-repeat';
+      copy.style.pointerEvents = 'none';
     });
   }
 
-  function refresh(): void {
-    if (disposed) return;
-    const desired = new Map<HTMLElement, { sources: ImageMount[]; kind: ComposerImage["kind"] }>();
-    for (const card of document.querySelectorAll('[data-composer-seat][data-conversation-region="composer"] [data-composer-card]')) {
-      if (!(card instanceof window.HTMLElement)) continue;
-      const sources = mounts.filter(mount => mount.host.contains(card));
-      if (sources.length === 0) continue;
-      desired.set(card, { sources, kind: "composer" });
-      // The + menu is inside InputBar's overlay anchor, positioned above the card.
-      for (const menu of card.querySelectorAll('[data-trigger-menu][data-menu-material]')) {
-        if (menu instanceof window.HTMLElement) desired.set(menu, { sources, kind: "composer" });
+  function refresh() {
+    const layers = new Map<ImageMount, DOMRect>();
+    const clips = new Map<ComposerImage, DOMRect>();
+    for (const image of images.values()) {
+      clips.set(image, image.clip.getBoundingClientRect());
+      for (const mount of image.scenes.keys()) {
+        if (!layers.has(mount)) layers.set(mount, mount.layer.getBoundingClientRect());
       }
     }
-    if (mounts.length > 0) {
-      for (const panel of document.querySelectorAll('[data-shortcut-modal="settings"]')) {
-        if (panel instanceof window.HTMLElement) {
-          // Settings is a body portal that can overlap all three regions. Align
-          // copies of their existing image planes in viewport space; the opaque
-          // theme base stops sidebar timestamps even with low-opacity/PNG images.
-          desired.set(panel, { sources: mounts, kind: "settings" });
-        }
+    for (const [image, bounds] of clips) {
+      for (const [mount, scene] of image.scenes) {
+        const rect = layers.get(mount)!;
+        Object.assign(scene.scene.style, {
+          left: `${rect.left - bounds.left}px`, top: `${rect.top - bounds.top}px`,
+          width: `${rect.width}px`, height: `${rect.height}px`,
+        });
       }
     }
-    for (const surface of images.keys()) if (!desired.has(surface)) remove(surface);
+  }
+
+  function update(mounts: ImageMount[]): void {
+    const desired = new Map<HTMLElement, { sources: ImageMount[]; kind: ComposerImage['kind'] }>();
+    let settings = false;
+    if (mounts.length) {
+      for (const card of document.querySelectorAll<HTMLElement>(CARD)) {
+        const sources = mounts.filter(mount => mount.host.contains(card));
+        if (!sources.length) continue;
+        desired.set(card, { sources, kind: 'composer' });
+        for (const menu of card.querySelectorAll<HTMLElement>(MENU)) desired.set(menu, { sources, kind: 'composer' });
+      }
+      for (const panel of document.querySelectorAll<HTMLElement>(PANEL)) {
+        settings = true;
+        desired.set(panel, { sources: mounts, kind: 'settings' });
+      }
+    }
+    settingsOpen(settings);
+    for (const [surface, image] of images) {
+      if (desired.get(surface)?.kind !== image.kind || image.clip.parentElement !== surface) remove(surface);
+    }
     const elements = new Set<Element>();
     for (const [surface, { sources, kind }] of desired) {
-      if (images.has(surface) && !images.get(surface)!.clip.isConnected) remove(surface);
       const image = images.get(surface) ?? add(surface, kind);
-      const bounds = image.clip.getBoundingClientRect();
       elements.add(surface);
       for (const [mount, scene] of image.scenes) {
         if (sources.includes(mount)) continue;
@@ -138,19 +145,15 @@ export function createComposerBackgrounds(document: Document, owner: string) {
         let scene = image.scenes.get(mount);
         if (!scene) {
           const layer = ownedDiv(`data-dsh-${kind}-scene`);
-          Object.assign(layer.style, { position: "absolute", overflow: "hidden", filter: kind === "settings" ? "blur(6px)" : "blur(4px)" });
-          const planes = [ownedDiv(`data-dsh-${kind}-plane`), ownedDiv(`data-dsh-${kind}-plane`)] as [HTMLDivElement, HTMLDivElement];
+          Object.assign(layer.style, { position: 'absolute', overflow: 'hidden', filter: kind === 'settings' ? 'blur(6px)' : 'blur(4px)' });
+          const planes: ImageScene['planes'] = [ownedDiv(`data-dsh-${kind}-plane`), ownedDiv(`data-dsh-${kind}-plane`)];
           layer.append(...planes);
           image.clip.append(layer);
-          scene = { scene: layer, planes, paint: ["unset", "unset"] };
+          scene = { scene: layer, planes, paint: ['unset', 'unset'] };
           image.scenes.set(mount, scene);
+          syncScene(mount, scene);
         }
-        const rect = mount.layer.getBoundingClientRect();
-        Object.assign(scene.scene.style, {
-          left: `${rect.left - bounds.left}px`, top: `${rect.top - bounds.top}px`,
-          width: `${rect.width}px`, height: `${rect.height}px`, zIndex: String(order),
-        });
-        syncScene(mount, scene);
+        scene.scene.style.zIndex = String(order);
         elements.add(mount.layer);
       }
     }
@@ -164,18 +167,25 @@ export function createComposerBackgrounds(document: Document, owner: string) {
       resize?.observe(element);
       observed.add(element);
     }
+    refresh();
   }
 
-  function queue(): void {
-    if (queued || disposed) return;
-    queued = true;
-    void Promise.resolve().then(() => { queued = false; refresh(); });
-  }
-
-  window.addEventListener("resize", queue);
-  document.addEventListener("scroll", queue, true);
+  function scroll() { if (images.size) queue(); }
+  document.addEventListener('scroll', scroll, true);
   return {
-    update(nextMounts: ImageMount[]) { mounts = nextMounts; refresh(); },
+    update, refresh,
+    tracks(node: Element) {
+      for (const [surface, image] of images) {
+        if (node.contains(surface)) return true;
+        // A sibling can move the card without resizing it or its layer. Limit
+        // invalidation to its innermost host, not the whole fullscreen tree.
+        if (image.kind === 'composer') {
+          const nearest = surface.closest('[data-dsh-background-chat], [data-dsh-background-right], [data-dsh-background-fullscreen]');
+          if (nearest?.contains(node)) return true;
+        }
+      }
+      return false;
+    },
     sync(mount: ImageMount) {
       for (const image of images.values()) {
         const scene = image.scenes.get(mount);
@@ -186,12 +196,11 @@ export function createComposerBackgrounds(document: Document, owner: string) {
       return [...images.values()].some(image => image.clip === node && !image.clip.isConnected);
     },
     dispose() {
-      disposed = true;
       resize?.disconnect();
       observed.clear();
-      window.removeEventListener("resize", queue);
-      document.removeEventListener("scroll", queue, true);
+      document.removeEventListener('scroll', scroll, true);
       for (const surface of images.keys()) remove(surface);
+      settingsOpen(false);
     },
   };
 }
