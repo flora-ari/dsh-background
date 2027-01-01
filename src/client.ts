@@ -20,7 +20,11 @@ interface SidebarPanelIconProps {
 interface ClientContext {
   effect(effect: () => (() => void), label?: string): (() => void);
   slots: {
-    inject(name: 'main' | 'sidebar.panellist' | 'settings.section', effect: () => (() => void)): (() => void);
+    inject(name: 'main' | 'sidebar.panellist' | 'settings.section' | 'settings.section.icon', effect: () => (() => void)): (() => void);
+    register(options: {
+      name: 'settings.section.icon';
+      id: string;
+    }, component: (props: SidebarPanelIconProps) => object): (() => void);
     register(options: {
       name: 'main';
       key: string;
@@ -172,8 +176,15 @@ window.__ModuleLoader__.load({
             order: 35,
             label: '背景 / Background',
           }, BackgroundSettings));
+          // DSH 0.4 renders the icon in a separate slot keyed by the section id.
+          // Older shells only have the direct SVG handled by mountSettingsIcon.
+          const unregisterSettingsIcon = ctx.slots.inject('settings.section.icon', () => ctx.slots.register({
+            name: 'settings.section.icon',
+            id: 'dsh-background',
+          }, BackgroundIcon));
 
           return () => {
+            unregisterSettingsIcon();
             disposeSettingsIcon();
             unregisterSettings();
             unregisterSidebar();

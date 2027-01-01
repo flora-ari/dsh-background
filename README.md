@@ -15,7 +15,7 @@
 可从 [GitHub Releases](https://github.com/flora-ari/dsh-background/releases) 下载 `.tgz` 安装包，也可以将下面的下载地址填入 Desktop 的插件安装页面，或通过 Web CLI 安装：
 
 ```sh
-dsh plugin --profile web add https://github.com/flora-ari/dsh-background/releases/download/v0.2.2/dsh-background-ari-0.2.2.tgz
+dsh plugin --profile web add https://github.com/flora-ari/dsh-background/releases/download/v0.2.3/dsh-background-ari-0.2.3.tgz
 ```
 
 ### Web
@@ -50,7 +50,7 @@ dsh plugin --profile desktop add github:flora-ari/dsh-background#main
 
 ```sh
 dsh plugin --profile web remove dsh-background
-dsh plugin --profile web add https://github.com/flora-ari/dsh-background/releases/download/v0.2.2/dsh-background-ari-0.2.2.tgz
+dsh plugin --profile web add https://github.com/flora-ari/dsh-background/releases/download/v0.2.3/dsh-background-ari-0.2.3.tgz
 ```
 
 开发过程中如已安装临时包 `flora-ari-dsh-background`，也要在对应 profile 移除它；Web 端可执行 `dsh plugin --profile web remove flora-ari-dsh-background`，然后安装上面的新版安装包。
@@ -70,13 +70,15 @@ npm run build
 npm pack
 ```
 
-完成上述构建后，`npm pack` 输出 `dsh-background-ari-0.2.2.tgz`。也可以用 `npm run package` 一次完成类型检查、构建与打包。在 Plugins 页面安装这个文件，或用 Web CLI 传入它的绝对路径（将下方占位路径替换为安装包的绝对路径）：
+完成上述构建后，`npm pack` 输出 `dsh-background-ari-0.2.3.tgz`。也可以用 `npm run package` 一次完成类型检查、构建与打包。在 Plugins 页面安装这个文件，或用 Web CLI 传入它的绝对路径（将下方占位路径替换为安装包的绝对路径）：
 
 ```sh
-dsh plugin --profile web add "absolute\path\to\dsh-background-ari-0.2.2.tgz"
+dsh plugin --profile web add "absolute\path\to\dsh-background-ari-0.2.3.tgz"
 ```
 
 ## 设置背景
+
+`v0.2.3` 适配 DeepSeek Harness `0.4.0-rc.2` 的设置图标接口，修复仅启用全局背景时中间栏和右侧面板遮挡壁纸的问题，并移除左侧会话列表底部多余的渐变色条。原有图片和轮播配置继续使用。若侧栏没有显示 **背景设置**，请先查看 **更多**，也可从 **账号菜单 → 设置 → 背景 / Background** 打开。若两个入口都没有，请在插件管理中确认 `dsh-background-ari` 已启用，完全退出并重启 Desktop。
 
 `v0.2.2` 修复第三方插件页面（如任务看板）的不透明布局底色遮挡背景的问题。插件页面在已有背景的布局内继承该区域的图片、轮播和位置；独立栏目、面板及卡片使用与消息块一致的 `6px` 背景模糊（约 30% 强度），嵌套面板不叠加模糊。输入框、操作按钮、状态颜色及文字保持原样；关闭对应背景或卸载插件后恢复原有样式。
 

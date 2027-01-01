@@ -958,6 +958,9 @@ ${issues.join("\n")}`);
       const clearBlockBackground = { ...transparentBackground, "background-image": "none" };
       const conversationContent = '[data-slot="conversation.chat.flow"], [data-chat-node-key], [data-slot="conversation.chat.node"]';
       function addSidebarControls(host) {
+        for (const fade of host.querySelectorAll('[class*="_scrollRegion"] > span[class*="_scrollFade"][aria-hidden="true"]')) {
+          if (fade instanceof window2.HTMLElement && !owned(fade)) desired.set(fade, { "background-image": "none" });
+        }
         for (const button of host.querySelectorAll('button[class*="_newSession"]')) {
           if (button instanceof window2.HTMLElement && !owned(button)) desired.set(button, transparentBackground);
         }
@@ -978,6 +981,13 @@ ${issues.join("\n")}`);
           for (const slot of mount.host.querySelectorAll('[data-slot="sidebar"], [data-slot="main"]')) {
             const column = slot.parentElement;
             if (column instanceof window2.HTMLElement && mount.host.contains(column)) desired.set(column, transparentBackground);
+          }
+          for (const surface of mount.host.querySelectorAll([
+            ':scope > [class*="_centerCol"]:has(> [class*="_mainPanel"] > [data-slot="main"])',
+            ":scope > [data-rightbar-col]",
+            ":scope > [data-rightbar-col] [data-sidebar-right-panel] [data-dockkit-pane][data-dockkit-content]"
+          ].join(", "))) {
+            if (surface instanceof window2.HTMLElement && !owned(surface)) desired.set(surface, transparentBackground);
           }
           for (const page of mount.host.querySelectorAll('[data-slot="main"] > [data-testid="task-manager-page"]')) {
             if (!(page instanceof window2.HTMLElement) || owned(page)) continue;
@@ -1620,6 +1630,7 @@ ${issues.join("\n")}`);
       }
       for (const button of document2.querySelectorAll(`${NAV_SELECTOR} button`)) {
         if (button.textContent?.trim() !== SETTINGS_LABEL) continue;
+        if (button.querySelector('[data-slot="settings.section.icon"]')) continue;
         if (button.querySelector(`:scope > img[${ICON_ATTRIBUTE}]`)) continue;
         const original = button.querySelector(":scope > svg");
         if (!original) continue;
@@ -1811,7 +1822,12 @@ ${issues.join("\n")}`);
               order: 35,
               label: "\u80CC\u666F / Background"
             }, BackgroundSettings));
+            const unregisterSettingsIcon = ctx.slots.inject("settings.section.icon", () => ctx.slots.register({
+              name: "settings.section.icon",
+              id: "dsh-background"
+            }, BackgroundIcon));
             return () => {
+              unregisterSettingsIcon();
               disposeSettingsIcon();
               unregisterSettings();
               unregisterSidebar();

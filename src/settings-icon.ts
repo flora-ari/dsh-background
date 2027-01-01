@@ -2,7 +2,7 @@ const SETTINGS_LABEL = '背景 / Background';
 const ICON_ATTRIBUTE = 'data-dsh-background-settings-icon';
 const NAV_SELECTOR = '[data-shortcut-modal="settings"] nav';
 
-/** Adapt our settings row while the Host's shell has no nav-icon slot. */
+/** Legacy shells place the default SVG directly in the button, without an icon slot. */
 export function mountSettingsIcon(document: Document, source: string): () => void {
   const Observer = document.defaultView?.MutationObserver;
   if (!Observer) return () => {};
@@ -19,6 +19,7 @@ export function mountSettingsIcon(document: Document, source: string): () => voi
     }
     for (const button of document.querySelectorAll<HTMLButtonElement>(`${NAV_SELECTOR} button`)) {
       if (button.textContent?.trim() !== SETTINGS_LABEL) continue;
+      if (button.querySelector('[data-slot="settings.section.icon"]')) continue;
       if (button.querySelector(`:scope > img[${ICON_ATTRIBUTE}]`)) continue;
       const original = button.querySelector<SVGSVGElement>(':scope > svg');
       if (!original) continue;

@@ -307,6 +307,11 @@ export function mountBackgrounds(
     const clearBlockBackground = { ...transparentBackground, "background-image": "none" };
     const conversationContent = '[data-slot="conversation.chat.flow"], [data-chat-node-key], [data-slot="conversation.chat.node"]';
     function addSidebarControls(host: HTMLElement): void {
+      // DSH 0.4 moved the bottom fade outside sidebar.workspaces. Keep the
+      // native theme fill on the host so translucent wallpapers still composite correctly.
+      for (const fade of host.querySelectorAll('[class*="_scrollRegion"] > span[class*="_scrollFade"][aria-hidden="true"]')) {
+        if (fade instanceof window!.HTMLElement && !owned(fade)) desired.set(fade, { "background-image": "none" });
+      }
       // SidebarRoot has no data hook for New Session. Match its CSS-module
       // local name on the button, independent of locale and generated hash.
       for (const button of host.querySelectorAll('button[class*="_newSession"]')) {
@@ -333,6 +338,16 @@ export function mountBackgrounds(
         for (const slot of mount.host.querySelectorAll('[data-slot="sidebar"], [data-slot="main"]')) {
           const column = slot.parentElement;
           if (column instanceof window!.HTMLElement && mount.host.contains(column)) desired.set(column, transparentBackground);
+        }
+        // DSH 0.4 inserts a mainPanel between the main slot and the opaque
+        // Windows/macOS center column. The right dock also paints a theme
+        // base even when no separate sidebar wallpaper is configured.
+        for (const surface of mount.host.querySelectorAll([
+          ':scope > [class*="_centerCol"]:has(> [class*="_mainPanel"] > [data-slot="main"])',
+          ':scope > [data-rightbar-col]',
+          ':scope > [data-rightbar-col] [data-sidebar-right-panel] [data-dockkit-pane][data-dockkit-content]',
+        ].join(', '))) {
+          if (surface instanceof window!.HTMLElement && !owned(surface)) desired.set(surface, transparentBackground);
         }
         // TaskManagerPage paints bg-base over the global layer; its list and
         // scroll containers are already transparent in Harness Web and Desktop.
