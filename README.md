@@ -8,6 +8,18 @@
 
 从 `v0.1.7` 起，安装包名为 `dsh-background-ari`，用于与市场中的其他同名背景插件区分。仓库名称、背景设置入口和客户端配置存储键保持原样。
 
+## v0.2.4 主要更新
+
+[下载安装包 dsh-background-ari-0.2.4.tgz](https://github.com/flora-ari/dsh-background/releases/download/v0.2.4/dsh-background-ari-0.2.4.tgz) · [查看发布说明](https://github.com/flora-ari/dsh-background/releases/tag/v0.2.4)
+
+- **本地图库不再挤占配置空间。** 图片和 WebP 缩略图存入 IndexedDB，配置只保留引用。导入时可选压缩，默认保留原图。旧版内嵌图片会自动迁移；IndexedDB 不可用时沿用原来的内嵌方式。
+- **调壁纸时可以直接看效果。** 不透明度、模糊和过渡时长支持滑块和数值输入。可以预览原图、调整顺序、立即切换当前图片，或展开「单图样式」单独设置。点「保存并应用」才会保存，取消或离开可恢复原配置。
+- **轮播先加载再切换。** 下一张图片解码完成后才开始淡入；远程图片失效或超时会自动跳过，并在设置页提示。窗口隐藏时暂停计时，回来后继续。
+- **更方便地从 DSH 控制背景。** 新增插件管理页配置入口，可隐藏侧栏快捷入口，设置界面跟随宿主切换中英文。支持相关服务的宿主可用 `/bg` 控制壁纸和轮播，也可自行绑定显示／隐藏和下一张快捷键。
+- **减少聊天时的重复渲染。** 固定布局改用 CSS，按帧合并位置更新，修复消息重排后输入框和「+」菜单的壁纸错位。保留左右侧栏底色隔离、右侧独立选图、消息毛玻璃及 Windows 顶栏连续背景。
+
+> **升级与备份：** 原有三区配置继续使用，无需重新选图。升级后请完全退出并重启 Desktop；Web 端请重启服务并刷新页面。跨设备迁移或备份时，请在「高级参数 JSON / 导入导出」中勾选 **导出时嵌入本地图片**，否则导出的本地图片引用只能在原图库中使用。
+
 ## 安装
 
 本仓库提供已编译的 `dist/`，安装时无需编译。包没有 `prepare`、`preinstall`、`install` 或 `postinstall` 脚本。
@@ -15,7 +27,7 @@
 可从 [GitHub Releases](https://github.com/flora-ari/dsh-background/releases) 下载 `.tgz` 安装包，也可以将下面的下载地址填入 Desktop 的插件安装页面，或通过 Web CLI 安装：
 
 ```sh
-dsh plugin --profile web add https://github.com/flora-ari/dsh-background/releases/download/v0.2.3/dsh-background-ari-0.2.3.tgz
+dsh plugin --profile web add https://github.com/flora-ari/dsh-background/releases/download/v0.2.4/dsh-background-ari-0.2.4.tgz
 ```
 
 ### Web
@@ -26,7 +38,7 @@ dsh plugin --profile web add https://github.com/flora-ari/dsh-background/release
 dsh plugin --profile web add github:flora-ari/dsh-background#main
 ```
 
-重启 Web 服务并刷新页面。迭代分支仅保留在本地，GitHub 安装使用 `#main`。
+重启 Web 服务并刷新页面。`#main` 安装主分支的最新代码；要固定使用本次发布的版本，请使用上方的 `.tgz` 下载地址。
 
 ### Desktop
 
@@ -50,7 +62,7 @@ dsh plugin --profile desktop add github:flora-ari/dsh-background#main
 
 ```sh
 dsh plugin --profile web remove dsh-background
-dsh plugin --profile web add https://github.com/flora-ari/dsh-background/releases/download/v0.2.3/dsh-background-ari-0.2.3.tgz
+dsh plugin --profile web add https://github.com/flora-ari/dsh-background/releases/download/v0.2.4/dsh-background-ari-0.2.4.tgz
 ```
 
 开发过程中如已安装临时包 `flora-ari-dsh-background`，也要在对应 profile 移除它；Web 端可执行 `dsh plugin --profile web remove flora-ari-dsh-background`，然后安装上面的新版安装包。
@@ -70,23 +82,17 @@ npm run build
 npm pack
 ```
 
-完成上述构建后，`npm pack` 输出 `dsh-background-ari-0.2.3.tgz`。也可以用 `npm run package` 一次完成类型检查、构建与打包。在 Plugins 页面安装这个文件，或用 Web CLI 传入它的绝对路径（将下方占位路径替换为安装包的绝对路径）：
+完成上述构建后，`npm pack` 输出 `dsh-background-ari-0.2.4.tgz`。也可以用 `npm run package` 一次完成类型检查、构建与打包。在 Plugins 页面安装这个文件，或用 Web CLI 传入它的绝对路径（将下方占位路径替换为安装包的绝对路径）：
 
 ```sh
-dsh plugin --profile web add "absolute\path\to\dsh-background-ari-0.2.3.tgz"
+dsh plugin --profile web add "absolute\path\to\dsh-background-ari-0.2.4.tgz"
 ```
 
 ## 设置背景
 
-`v0.2.3` 适配 DeepSeek Harness `0.4.0-rc.2` 的设置图标接口，修复仅启用全局背景时中间栏和右侧面板遮挡壁纸的问题，并移除左侧会话列表底部多余的渐变色条。原有图片和轮播配置继续使用。若侧栏没有显示 **背景设置**，请先查看 **更多**，也可从 **账号菜单 → 设置 → 背景 / Background** 打开。若两个入口都没有，请在插件管理中确认 `dsh-background-ari` 已启用，完全退出并重启 Desktop。
+从侧边栏的 **背景设置**、**账号菜单 → 设置 → 背景**，或 **插件 → dsh-background-ari** 进入。各入口共用配置。侧栏找不到入口时，请查看 **更多**，或从另外两个入口重新打开「显示侧栏入口」。旧版 DSH 可能没有插件详情页配置入口。若所有入口都没有，请确认插件已启用，完全退出并重启 Desktop。
 
-`v0.2.2` 修复第三方插件页面（如任务看板）的不透明布局底色遮挡背景的问题。插件页面在已有背景的布局内继承该区域的图片、轮播和位置；独立栏目、面板及卡片使用与消息块一致的 `6px` 背景模糊（约 30% 强度），嵌套面板不叠加模糊。输入框、操作按钮、状态颜色及文字保持原样；关闭对应背景或卸载插件后恢复原有样式。
-
-点击主侧边栏的 **背景设置**，即可直接进入背景配置页面。入口排在自动化任务后面；侧边栏收起时仍可通过图标打开。设置弹窗内原有的 **背景 / Background** 入口也保留，两处均使用本项目的 [asset/icon.png](./asset/icon.png) 图标和同一份背景配置。
-
-主页面中的背景设置表单在可用内容区域水平居中，长表单可以纵向滚动。
-
-背景设置可从插件管理页、设置弹窗和侧边栏进入。选中区域后可以添加图片、排序、预览原图、调整单图样式或立即显示指定图片。滑块和数值输入即时预览，**保存并应用**才会持久化；取消或离开会恢复已保存配置。关闭侧边栏快捷入口不影响其他入口。界面跟随宿主中英文切换；没有语言服务时使用中文。
+选中区域后可以添加图片、排序、预览原图、调整单图样式或立即显示指定图片。滑块和数值输入即时预览，**保存并应用**才会持久化；取消或离开会恢复已保存配置。界面跟随宿主中英文切换；没有语言服务时使用中文。
 
 支持相应服务的宿主还可使用 `/bg` 临时隐藏或显示壁纸、显示下一张、暂停或恢复轮播、打开背景设置。快捷键 `dsh-background.toggle` 和 `dsh-background.next` 默认不占用键位，可在宿主中绑定。切图优先使用最近选择的区域；窗口隐藏时轮播暂停，恢复可见后续接。
 
@@ -235,6 +241,10 @@ JSON 是本插件设置页面使用的配置格式；背景设置保存在客户
 `v0.2.0` 修复部分子组件背景显示异常，让新会话按钮、右侧边栏标签、会话消息、文件卡片和行内代码透出所在区域的背景图片。
 
 `v0.2.1` 修复全局背景在会话界面中的显示问题，加入对话框和插件模块窗口的背景显示与模糊效果，避免历史聊天文字透出；更新插件图标，修复图标超出体积限制导致的元信息报错。
+
+`v0.2.2` 修复第三方插件页面（如任务看板）的不透明布局底色遮挡背景的问题。插件页面在已有背景的布局内继承该区域的图片、轮播和位置；独立栏目、面板及卡片使用与消息块一致的 `6px` 背景模糊，嵌套面板不叠加模糊。输入框、操作按钮、状态颜色及文字保持原样；关闭对应背景或卸载插件后恢复原有样式。
+
+`v0.2.3` 适配 DeepSeek Harness `0.4.0-rc.2` 的设置图标接口，修复仅启用全局背景时中间栏和右侧面板遮挡壁纸的问题，并移除左侧会话列表底部多余的渐变色条。
 
 Windows 原生窗口按钮背景色尚无实机像素验证。Harness 的插件 API 尚未稳定，之后的版本可能需要适配。
 

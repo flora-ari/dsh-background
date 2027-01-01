@@ -1,0 +1,36 @@
+name: Publish v0.2.4
+
+on:
+  push:
+    tags: [v0.2.4]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Pack the checked-in build and extract release notes
+        run: |
+          npm pack --ignore-scripts
+          node --input-type=module <<'JS'
+          import { readFileSync, writeFileSync } from 'node:fs';
+          const text = readFileSync('README.md', 'utf8');
+          const section = text.split('## v0.2.4 主要更新')[1]?.split('\n## 安装')[0];
+          const notes = section?.slice(section.indexOf('\n- **')).trim();
+          if (!notes?.startsWith('- **')) throw new Error('Missing release notes');
+          writeFileSync(`${process.env.RUNNER_TEMP}/notes.md`, notes + '\n\n安装包：`dsh-background-ari-0.2.4.tgz`，已编译，无需自行构建。\n');
+          JS
+          sha256sum dsh-background-ari-0.2.4.tgz
+      - name: Publish the release and installation package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.2.4 dsh-background-ari-0.2.4.tgz \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "dsh-background-ari v0.2.4 · 本地图库、实时预览与轮播优化" \
+            --notes-file "$RUNNER_TEMP/notes.md" --latest
